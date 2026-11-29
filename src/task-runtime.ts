@@ -37,6 +37,8 @@ export class TaskRuntimeService extends Service {
     }
     const root = config.homeDir ?? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'a2d2', 'task-runtime')
     this.runner = new TaskRunner(ctx, new RuntimeStore(root), new RuntimeHost(ctx), options)
+    // Deprecated no-op after #376: the in-loop pre-step admission gate was
+    // removed. This legacy row is disabled by default and removed in Phase 1.
     ctx.a2d2.installRuntimeExecutionGuard((agent, messages) => this.runner.allowed(agent, messages))
     ctx.effect(() => {
       let recovering: Promise<void> | undefined

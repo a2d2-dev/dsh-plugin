@@ -28,6 +28,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const root of roots.splice(0)
   await rm(target, { recursive: true, force: true })
 } })
 const operator = { operator: true }
+const hold = { reason: 'human' as const, checkedFacts: ['LF must decide'], wakeCondition: 'LF explicitly answers' }
 const resource = { runtimeId: 'host', workspaceId: 'workspace' }
 const model = { provider: 'fake', model: 'exact', reasoningEffort: 'high' }
 const choices = { agentPresets: ['agent'], permissionPresets: ['safe'], models: [model], defaults: { agentPreset: 'agent', permissionPreset: 'safe', model } }
@@ -201,7 +202,7 @@ it('pauses only new intake, retains active work, completes only at actual host i
 
 it('waiting yields after the safe boundary, and public/native input plus resume cannot bypass the occupied slot', async () => {
   const h = await setup(); completed(await h.app.execute(h.configure, operator)); const first = await h.execution()
-  completed(await h.app.sessionControl(first.session, 'wait-first', 'wait', 'Need a decision'))
+  completed(await h.app.sessionControl(first.session, 'wait-first', 'wait', 'Need a decision', undefined, hold))
   await h.app.reconcileControls(); expect((await h.status()).active).toEqual(first.ref)
   h.host.idle(first); await h.app.reconcileControls(); const second = await h.execution()
   expect(second.id).not.toBe(first.id)
@@ -211,7 +212,7 @@ it('waiting yields after the safe boundary, and public/native input plus resume 
   expect(await h.host.authorize(first.session.sessionId, [{ id: 'native-answer', role: 'user', content: [{ type: 'text', text: 'Native answer' }], source: { kind: 'user' } }])).toBe(false)
   expect(await h.host.allowed.get(first.session.sessionId)!()).toBe(false)
   await h.app.reconcileControls(); expect(h.host.sends).toHaveLength(2); expect(h.host.wakes).toHaveLength(0)
-  completed(await h.app.sessionControl(second.session, 'wait-second', 'wait', 'Need another decision'))
+  completed(await h.app.sessionControl(second.session, 'wait-second', 'wait', 'Need another decision', undefined, hold))
   h.host.idle(second); await h.app.reconcileControls()
   expect((await h.status()).active).toEqual(first.ref)
   expect(h.host.sessionsCreated.size).toBe(2)
@@ -253,7 +254,7 @@ it('blocks changed credential identity and disabled sources without losing exist
   await h.app.reconcileControls()
   expect((await h.status()).scope.identity).toEqual({ login: 'alice', nodeId: 'ALICE' })
   expect((await h.status()).error?.code).toBe('github-identity-changed')
-  completed(await h.app.sessionControl(first.session, 'wait', 'wait', 'Waiting'))
+  completed(await h.app.sessionControl(first.session, 'wait', 'wait', 'Waiting', undefined, hold))
   h.host.idle(first); await h.app.reconcileControls()
   expect((await h.status()).active).toBeUndefined(); expect(h.host.sessionsCreated.size).toBe(1)
   const source = completed(await h.app.query({ type: 'source.list', projectId: h.scope.projectId }, operator)).sources![0]!
@@ -305,7 +306,7 @@ it('retains an explicit pause despite native and public replies until a serializ
   completed(await h.app.execute({ type: 'task.input', commandId: 'paused-answer', ...fence(first), text: 'Queued reply', kind: 'input' }, operator))
   expect(await h.host.authorize(first.session.sessionId, [{ id: 'paused-native', role: 'user', content: [{ type: 'text', text: 'Native reply' }], source: { kind: 'user' } }])).toBe(false)
   expect((await h.status()).items[0]!.resumeRequested).not.toBe(true)
-  completed(await h.app.sessionControl(second.session, 'wait-second', 'wait', 'Waiting'))
+  completed(await h.app.sessionControl(second.session, 'wait-second', 'wait', 'Waiting', undefined, hold))
   h.host.idle(second); await h.app.reconcileControls()
   expect((await h.status()).active).toBeUndefined(); expect(h.host.sends).toHaveLength(2)
   completed(await h.app.execute({ type: 'task.control', commandId: 'explicit-resume', ...fence(first), action: 'resume', text: 'Process queued replies' }, operator))
@@ -837,7 +838,7 @@ it('retains failed settlement capacity until an explicit task recovery and never
   const h = await setup()
   completed(await h.app.execute({ ...h.configure, queue: { ...queue, concurrency: 1 } }, operator))
   const first = await h.execution()
-  completed(await h.app.sessionControl(first.session, 'wait-before-settle', 'wait', 'Need input'))
+  completed(await h.app.sessionControl(first.session, 'wait-before-settle', 'wait', 'Need input', undefined, hold))
   h.host.idle(first)
   const settle = vi.spyOn(h.host.execution, 'settle').mockRejectedValue(new Error('Settlement unknown'))
   await h.app.reconcileControls()
@@ -935,7 +936,7 @@ it('orders resumed work with new waiting work and keeps pause-next effective for
   h.remote.issues = [issue(1), issue(2), issue(3)]
   completed(await h.app.execute({ ...h.configure, queue: { ...queue, concurrency: 1 } }, operator))
   const first = await h.execution()
-  completed(await h.app.sessionControl(first.session, 'ordered-wait', 'wait', 'Wait for user'))
+  completed(await h.app.sessionControl(first.session, 'ordered-wait', 'wait', 'Wait for user', undefined, hold))
   h.host.idle(first); await h.app.reconcileControls()
   const second = await h.execution()
   completed(await h.app.execute({ type: 'task.input', commandId: 'ordered-answer', ...fence(first), text: 'Proceed', kind: 'input' }, operator))
@@ -956,7 +957,7 @@ it.each(['resume', 'reconcile'] as const)('allows explicit Task %s through a pau
   if (action === 'reconcile') h.host.failAfterCreation = 1
   completed(await h.app.execute({ ...h.configure, queue: { ...queue, concurrency: 1 } }, operator))
   const first = await h.execution()
-  if (action === 'resume') completed(await h.app.sessionControl(first.session, 'paused-recovery-wait', 'wait', 'Need a decision'))
+  if (action === 'resume') completed(await h.app.sessionControl(first.session, 'paused-recovery-wait', 'wait', 'Need a decision', undefined, hold))
   h.host.idle(first); await h.app.reconcileControls()
   const second = await h.execution()
   expect(second.id).not.toBe(first.id)
@@ -1432,7 +1433,7 @@ it.each(['idle', 'running', 'waiting', 'paused', 'model-failure', 'user-aborted'
     expect((await h.status()).slots).toEqual([first.ref])
     completed(await h.app.execute({ type: 'continuous.set-enabled', commandId: 'freeze-new-intake', ...h.scope, expectedVersion: 1, enabled: false }, operator))
     const calls = [h.host.ensures.length, h.host.sends.length, h.host.wakes.length]
-    if (status === 'waiting' || status === 'paused') completed(await h.app.sessionControl(first.session, 'retain-business-control', status === 'waiting' ? 'wait' : 'pause', 'Explicit business hold'))
+    if (status === 'waiting' || status === 'paused') completed(await h.app.sessionControl(first.session, 'retain-business-control', status === 'waiting' ? 'wait' : 'pause', 'Explicit business hold', undefined, status === 'waiting' ? hold : undefined))
     if (status === 'model-failure' || status === 'user-aborted') {
       const log = await ctx.sessionPersistence.open(SessionId(first.session.sessionId), 'write')
       await log.append([{ type: 'turn/start', seq: SessionSeq(0), time: Date.now(), data: { turn: 1 } }, { type: 'turn/end', seq: SessionSeq(1), time: Date.now(), data: { turn: 1, reason: status === 'user-aborted' ? { kind: 'aborted', reason: { kind: 'user' } } : { kind: 'error', error: { code: 'provider-error', message: 'Real model failure' } } } }])

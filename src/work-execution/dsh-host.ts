@@ -1,8 +1,4 @@
-import { supersededReminders } from './reminders.ts'
 import { continuationBoundary } from './continuation.ts'
-import { createHash } from 'node:crypto'
-import { humanGuardIntent } from './guard.ts'
-import type { WorkGuard } from './guard.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -14,14 +10,14 @@ import type {} from '@deepseek-ai/dsh-fs-local'
 import type {} from '@deepseek-ai/dsh-bash-local'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import { createUserMessage, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { WorkEvent, WorkExecution } from '../work-types.ts'
 import { RuntimeHost } from '../task-runtime/host.ts'
 import { rootSessionProfile } from '../root-session.ts'
 import { resolveSessionAgent } from '../official-session.ts'
 import { WorkExecutionError } from './host.ts'
-import type { WorkAdmission, MaintenanceAdmission, WorkExecutionHost } from './host.ts'
+import type { WorkAdmission, WorkExecutionHost } from './host.ts'
 import { settleUncollectedJob } from './job-observation.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -62,174 +58,47 @@ export class DshWorkExecutionHost implements WorkExecutionHost {
     return service as NonNullable<Context[K]>
   }
   private authorize?: (sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]) => Promise<WorkAdmission>
-  private stepBoundary?: (sessionId: string) => Promise<boolean>
-  connectStepBoundary(observe: (sessionId: string) => Promise<boolean>): void { this.stepBoundary = observe }
   private conversation?: (sessionId: string) => Promise<string | undefined>
-  private pendingHumanInput?: (sessionId: string) => Promise<readonly import('../work-types.ts').NativeWorkMessage[]>
-  private readonly maintenanceTurns = new WeakMap<Agent, MaintenanceAdmission>()
-  private readonly admittedTurns = new WeakMap<Agent, number>()
-  private readonly conversationSnapshots = new WeakMap<Agent, string>()
+  private readonly maintenance = new WeakMap<Agent, { operationId: string; step: string }>()
   private readonly activeTools = new Map<import('@deepseek-ai/dsh-tools').ToolExecutionToken, import('@deepseek-ai/dsh-tools').ToolExecution>()
-  private readonly resumeInstructions = new WeakMap<Agent, string>()
-  private guard?: WorkGuard
-  private readonly guardWaitCommands = new WeakMap<Agent, string>()
-  private readonly guardProgress = new WeakMap<Agent, Set<string>>()
-  private readonly guardIntent = new WeakMap<Agent, ReturnType<typeof humanGuardIntent>>()
-  connectGuard(guard: WorkGuard): void { this.guard = guard }
-  private steerGuard(agent: Agent, text: string): void {
-    agent.steer(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'a2d2-work-context', form: 'notice', summary: '继续已授权的工作' } }))
-  }
   private connected = false
-  connect(authorize: (sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]) => Promise<WorkAdmission>, conversation?: (sessionId: string) => Promise<string | undefined>, pendingHumanInput?: (sessionId: string) => Promise<readonly import('../work-types.ts').NativeWorkMessage[]>): void {
+  /**
+   * Register the scheduler-side admission policy. This deliberately installs no
+   * host pre-step hook: a pre-step claim cannot safely reject business input
+   * because DSH permanently ends the claimed messages without requeue.
+   */
+  connect(authorize: (sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]) => Promise<WorkAdmission>, conversation?: (sessionId: string) => Promise<string | undefined>): void {
     this.authorize = authorize
     this.conversation = conversation
-    this.pendingHumanInput = pendingHumanInput
     if (this.connected) return
     this.connected = true
-    this.ctx.on('agent/pre-step', async ({ agent, messages, turn }, next) => {
-      // Task scheduling controls automatic turns, never the native human conversation.
-      // An admitted turn can finish its tool results and final answer after wait/done.
-      const managed = !!await this.conversation?.(agent.id)
-      if (managed) {
-        const superseded = supersededReminders([...messages, ...agent.inbox.nextStep, ...agent.inbox.nextTurn])
-        for (const id of superseded) {
-          if (agent.inbox.remove(MessageId(id))) continue
-          const claimed = messages.find(message => message.id === id)
-          if (claimed) {
-            // A claim is not consumption. Publish its explicit cancellation so
-            // a later source seal cannot resurrect this superseded envelope.
-            agent.inbox.splice('next-turn', agent.inbox.nextTurn.length, 0, [claimed])
-            agent.inbox.remove(claimed.id)
-          }
-        }
-        const replacedHead = messages.some(message => superseded.has(message.id))
-        for (let i = messages.length - 1; i >= 0; i--) if (superseded.has(messages[i]!.id)) messages.splice(i, 1)
-        if (replacedHead && !messages.length) {
-          const retained = agent.inbox.nextStep[0] ?? agent.inbox.nextTurn[0]
-          if (retained && agent.inbox.remove(retained.id)) messages.push(retained)
-        }
-      }
-      const humans = messages.filter(message => message.source?.kind === 'user')
-      const automatic = messages.filter(message => message.source?.kind !== 'user')
-      // Queue controls normal unmanaged conversations. Managed Task input must
-      // reach the next safe step even when the automatic head is admissible.
-      if (managed) for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
-        if (message.source?.kind === 'user' && agent.inbox.remove(message.id)) humans.push(message)
-      }
-      if (managed && this.pendingHumanInput) {
-        const pending = await this.pendingHumanInput(agent.id)
-        if (pending.length) {
-          const seen = new Set<string>(messages.map(message => message.id))
-          for (const message of humans) seen.add(message.id)
-          for (const event of await this.runtime.events(agent.id)) if (event.type === 'user/message') seen.add(event.data.id)
-          humans.unshift(...structuredClone(pending.filter(message => !seen.has(message.id))) as UserMessage[])
-        }
-      }
-      const human = humans.length > 0
-      const proceed = human || this.maintenanceTurns.has(agent) || await this.stepBoundary?.(agent.id) !== false
-      if (human && automatic.length || !human && (!proceed || this.admittedTurns.get(agent) !== turn)) {
-        // The host claims one next-turn envelope. Old job notices must not
-        // hide the exact awaited result. Keep maintenance batches and other
-        // queued inputs separate; they retain their original admission path.
-        if (managed && !automatic.some(message => (message.source as { kind?: string } | undefined)?.kind === 'a2d2-work-maintenance')) {
-          for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
-            if ((message.source as { kind?: string } | undefined)?.kind === 'tool-jobs' && agent.inbox.remove(message.id)) automatic.push(message)
-          }
-        }
-        const admission = await this.authorize!(agent.id, automatic)
-        if (!admission) {
-          // Authorization persists deferred automatic envelopes in their Task
-          // recovery lane. Human conversation never smuggles them past control.
-          if (!human) return { kind: 'reject' }
-          messages.splice(0, messages.length, ...humans)
-          this.maintenanceTurns.delete(agent)
-        } else {
-          if (human && typeof admission === 'object') agent.inbox.splice('next-turn', 0, 0, automatic)
-          messages.splice(0, messages.length, ...(human && typeof admission === 'object' ? [] : automatic), ...humans)
-          if (!human && typeof admission === 'object') this.maintenanceTurns.set(agent, admission)
-          else this.maintenanceTurns.delete(agent)
-        }
-      } else if (human) messages.splice(0, messages.length, ...humans)
-      if (human) {
-        this.maintenanceTurns.delete(agent)
-        this.guardIntent.set(agent, humanGuardIntent(humans))
-        await this.guard?.(agent.id, { kind: 'ingress', messages: humans })
-      }
-      const decision = await next()
-      if (decision.kind === 'reject') return decision
-      const scope = this.maintenanceTurns.get(agent)
-      if (scope?.step === 'settle') decision.messages = decision.messages.filter(message => scope.messageIds!.includes(message.id))
-      this.admittedTurns.set(agent, turn)
-      const context = [await this.conversation?.(agent.id), this.resumeInstructions.get(agent)].filter(Boolean).join('\n')
-      this.resumeInstructions.delete(agent)
-      if (context && context !== this.conversationSnapshots.get(agent)) {
-        this.conversationSnapshots.set(agent, context)
-        decision.messages.push(createUserMessage({
-          content: [{ type: 'text', text: context }],
-          source: { kind: 'a2d2-work-context', form: 'notice', summary: context.split('\n')[0]! },
-        }))
-      }
-      return decision
-    }, { prepend: true })
-    this.ctx.on('agent/created', async ({ agent, source, signal }) => {
-      if (!['startup', 'resume', 'compact'].includes(source) || signal?.aborted) return
-      const instruction = await this.guard?.(agent.id, { kind: 'resume' })
-      // Resolving/viewing a Session may create its Agent. Keep this directive
-      // silent until an independently admitted turn; browsing never starts work.
-      if (instruction && !signal?.aborted) this.resumeInstructions.set(agent, instruction)
-    })
-    this.ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
-      if (signal.aborted || this.maintenanceTurns.has(agent)) return
-      const intent = this.guardIntent.get(agent) ?? { answerOnly: false, recheckWait: false }
-      const progress = [...(this.guardProgress.get(agent) ?? [])]
-      this.guardProgress.delete(agent)
-      const currentWaitCommand = this.guardWaitCommands.get(agent)
-      this.guardWaitCommands.delete(agent)
-      const instruction = await this.guard?.(agent.id, { kind: 'stopping', progress, ...intent, ...(currentWaitCommand ? { currentWaitCommand } : {}) })
-      if (instruction && !signal.aborted) this.steerGuard(agent, instruction)
-    })
-    this.ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') { this.admittedTurns.delete(agent); this.maintenanceTurns.delete(agent); this.guardIntent.delete(agent); this.guardProgress.delete(agent); this.guardWaitCommands.delete(agent) } })
+    // Maintenance scope is bookkeeping for tool-level authority only. It never
+    // filters or rejects native input.
+    this.ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') this.maintenance.delete(agent) })
     this.ctx.inject(['tools'], toolsCtx => { toolsCtx.effect(() => toolsCtx.tools.guard(exec => {
-      const scope = exec.agent && this.maintenanceTurns.get(exec.agent)
+      const scope = exec.agent && this.maintenance.get(exec.agent)
       if (!scope) return
       const allowed = scope.step === 'material' ? exec.name === 'work_continuation_material'
         : scope.step === 'receive' ? exec.name === 'work_continuation_received'
-        : scope.step === 'collect' && exec.name === 'job_output' && scope.jobIds?.includes(String((exec.arguments as { job_id?: unknown } | undefined)?.job_id))
+        : scope.step === 'collect' && exec.name === 'job_output'
       if (!allowed || exec.parent) return `Continuation ${scope.operationId} permits only its ${scope.step} maintenance step; business tools require explicit Task resume`
     }), 'narrow continuation maintenance tools') })
-    this.ctx.on('tools/result', (exec, result) => {
-      this.activeTools.delete(exec.token)
-      if (exec.agent && !exec.parent && !result.isError && exec.name === 'work_control') {
-        const args = exec.arguments as { action: string; yield_reason?: string }
-        if (args.action === 'wait' && args.yield_reason && args.yield_reason !== 'internal') {
-          const value = JSON.parse((result.value as { result: string }).result) as { status: string; saved?: boolean }
-          if (value.status === 'completed' && value.saved) this.guardWaitCommands.set(exec.agent,
-            `tool:${createHash('sha256').update(JSON.stringify([this.runtimeId, exec.agent.id, exec.callId])).digest('hex')}`)
-        }
-      }
-      // A report/status/Goal update is coordination, not work. Repeated identical
-      // reads keep the same identity across turns and process reloads.
-      if (!exec.agent || exec.parent || result.isError || this.maintenanceTurns.has(exec.agent)
-        || /^(?:work_(?!related_issue$).*|.*goal.*)$/.test(exec.name)) return
-      let identity: unknown = [exec.name, exec.arguments, result.content]
-      if (exec.name === 'work_related_issue') {
-        // This tool's own normalized result has a stable source schema. Fresh
-        // observation timestamps and local report versions are not new facts.
-        const value = JSON.parse((result.value as { result: string }).result) as { status: string; issue?: import('../work-sources/types.ts').GitHubIssue }
-        if (value.status !== 'completed' || !value.issue) return
-        const { observedAt, updatedAt, ...issue } = value.issue
-        identity = [exec.name, issue]
-      }
-      const key = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
-      const progress = this.guardProgress.get(exec.agent) ?? new Set<string>()
-      progress.add(key)
-      this.guardProgress.set(exec.agent, progress)
-    })
+    this.ctx.on('tools/result', exec => { this.activeTools.delete(exec.token) })
     this.ctx.on('tools/pre-execute', async (exec, next) => {
       // Observation includes admission still in flight. Task writes authorize in WorkApplication.
       this.activeTools.set(exec.token, exec)
       return next()
     }, { prepend: true })
+  }
+  /**
+   * Scheduler-side admission over the stored policy. Callers decide delivery
+   * before waking; this method never claims input, mutates the inbox or wakes.
+   * `undefined` means the Session is unmanaged, so admission does not apply.
+   */
+  async admit(sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]): Promise<WorkAdmission | undefined> {
+    if (!this.authorize) return undefined
+    if (this.conversation && !await this.conversation(sessionId)) return undefined
+    return this.authorize(sessionId, messages)
   }
   async failure(execution: WorkExecution): Promise<{ id: string; message: string; userCancelled: boolean } | undefined> {
     if (!execution.actual) return undefined
@@ -336,7 +205,10 @@ export class DshWorkExecutionHost implements WorkExecutionHost {
             replaced = replacement?.returned === true && replacement.endSeq === binding.replacementEndSeq && replacement.attempt?.reason === 'completed' && ['idle', 'inactive'].includes(replacement.status)
           }
           if (carried && child.returned && child.attempt?.reason !== 'completed' && !replaced) blockers.push({ code: 'child-work-unfinished', session: child.session })
-          if (!replaced && (!child.returned || (child.mode === 'continuable' && child.result !== 'consumed' && !child.coordinatorReceived) || child.mode === 'unknown')) blockers.push({ code: 'native-result-pending', session: row.session })
+          // A native notice reaching the parent log is not a coordinator
+          // receipt. Completion still requires the exact full result read, now
+          // enforced here rather than by rejecting the notice in a pre-step.
+          if (!replaced && (!child.returned || (child.mode === 'continuable' && !child.coordinatorReceived) || child.mode === 'unknown')) blockers.push({ code: 'native-result-pending', session: row.session })
           if (!roots.has(sessionKey(child.session))) roots.set(sessionKey(child.session), { session: child.session, role: 'native-child', parent: row.session })
         }
         if (row.jobObservation === 'unavailable') { blockers.push({ code: 'job-observation-unavailable', session: row.session }); limitations.add('当前宿主缺少正式 jobs.observe 非消费接口，无法证明终态结果已交付。') }
@@ -708,6 +580,17 @@ export class DshWorkExecutionHost implements WorkExecutionHost {
   async deliver(execution: WorkExecution, event: WorkEvent, inMaintenance = false): Promise<'delivered' | 'consumed'> {
     const id = SessionId(execution.session.sessionId)
     const delivery = this.delivery(event)
+    const source = delivery.message.source as { kind?: string; operationId?: string; step?: string } | undefined
+    // Narrow tool authority follows the exact delivered maintenance request.
+    // This is not input admission: the host still owns claiming and waking.
+    const agent = this.ctx.get('agents')?.get(id)
+    if (agent && source?.kind === 'a2d2-work-maintenance' && source.operationId && source.step) {
+      this.maintenance.set(agent, { operationId: source.operationId, step: source.step })
+    } else if (agent && (source?.kind === 'user' || source?.kind === 'a2d2-work-dispatch')) {
+      // A scheduler-delivered business input in the same turn removes the
+      // maintenance-only restriction; it never filters the native claim.
+      this.maintenance.delete(agent)
+    }
     await this.runtime.deliver(id, delivery, inMaintenance)
     return await this.runtime.deliveryState(id, delivery) === 'consumed' ? 'consumed' : 'delivered'
   }

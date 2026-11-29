@@ -5,11 +5,10 @@ export type WorkAdmission = boolean | MaintenanceAdmission
 
 /** Trusted host boundary. check must be read-only and reject missing capabilities before reservation. */
 export interface WorkExecutionHost {
-  connect(authorize: (sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]) => Promise<WorkAdmission>, conversation?: (sessionId: string) => Promise<string | undefined>, pendingHumanInput?: (sessionId: string) => Promise<readonly import('../work-types.ts').NativeWorkMessage[]>): void
-  /** Observe between completed steps. False rechecks admission without revoking
-   * an admitted turn's ordinary result/final-answer allowance after wait/done. */
-  connectStepBoundary?(observe: (sessionId: string) => Promise<boolean>): void
-  connectGuard?(guard: import('./guard.ts').WorkGuard): void
+  /** Register scheduler-side admission. The host must not gate native input in a pre-step. */
+  connect(authorize: (sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]) => Promise<WorkAdmission>, conversation?: (sessionId: string) => Promise<string | undefined>): void
+  /** Scheduler-side admission. Undefined means the Session is unmanaged. Never wakes or claims input. */
+  admit?(sessionId: string, messages?: readonly import('../work-types.ts').NativeWorkMessage[]): Promise<WorkAdmission | undefined>
   connectObservation?(scope: import('./observation.ts').ObservationScope): void
   observation?(execution: WorkExecution, associations?: readonly import('../work-types.ts').SessionAssociation[], reporter?: import('@deepseek-ai/dsh-tools').ToolExecutionToken): Promise<import('./observation.ts').ExecutionObservation>
   childReceiptCommitted?(execution: WorkExecution, receipt: NonNullable<WorkExecution['childReceipts']>[number]): Promise<boolean>

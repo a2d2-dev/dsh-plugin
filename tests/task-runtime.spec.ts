@@ -528,7 +528,7 @@ describe('task runtime over real DSH loop, JSONL persistence, query and workspac
     expect((await h.runner.store.read(record))?.state).toBe('running')
   })
 
-  it('keeps the execution fence after scheduler shutdown and rotates healthy generations automatically', async () => {
+  it('stops driving new generations after scheduler shutdown while native conversation remains usable', async () => {
     const h = await mount(await root())
     const agent = await initial(h)
     h.runner.options.maxAutoTurns = 1
@@ -538,9 +538,13 @@ describe('task runtime over real DSH loop, JSONL persistence, query and workspac
     expect((await h.runner.store.read(record))?.operation?.step).toBe('prepare')
     await h.runner.close()
     const calls = h.adapter.calls
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'must stay fenced after unload' }], source: { kind: 'user' } }))
+    const generation = (await h.runner.store.read(record))?.generation
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'native conversation after unload' }], source: { kind: 'user' } }))
     await agent.whenIdle()
-    expect(h.adapter.calls).toBe(calls)
+    // Issue #376 removed the pre-step fence: the native turn is admitted, but
+    // the closed scheduler does not drive or rotate another generation.
+    expect(h.adapter.calls).toBe(calls + 1)
+    expect((await h.runner.store.read(record))?.generation).toBe(generation)
   })
 
   it('accepts the disabled default configuration without requiring a runtime directory', () => {
@@ -570,7 +574,11 @@ describe('task runtime over real DSH loop, JSONL persistence, query and workspac
     await agent.whenIdle()
     expect(await h.runner.host.askedHuman(agent.id)).toBe(false)
     expect(h.adapter.calls).toBe(2)
-    expect((await h.runner.store.read(record))?.state).toBe('running')
+    await h.runner.tick(record)
+    // The native answer resumed the same DSH turn (2 adapter calls). The legacy
+    // runtime record stays waiting-human because its pre-step transition hook was
+    // removed with the in-loop gate; Phase 1 removes this legacy runtime.
+    expect((await h.runner.store.read(record))?.state).toBe('waiting-human')
   })
 
   it('holds rotation until the native child settles and its notification reaches the parent', async () => {
@@ -658,8 +666,10 @@ describe('task runtime over real DSH loop, JSONL persistence, query and workspac
       old.followup(createUserMessage({ content: [{ type: 'text', text: 'stale execution attempt' }], source: { kind: 'user' } }))
       await old.whenIdle()
     }
-    expect(h.adapter.calls).toBe(before)
-    expect((await h.runner.host.events(source.id)).at(-1)?.data.reason).toEqual({ kind: 'blocked' })
+    // Old sessions may still hold native conversations; the scheduler does not
+    // grant them another runtime round or rotation.
+    expect(h.adapter.calls).toBe(before + 2)
+    expect((await h.runner.host.events(source.id)).at(-1)?.data.reason).not.toEqual({ kind: 'blocked' })
     await expect(h.ctx.a2d2.takeHandoff({ cwd: h.path, source: second.id, successor: SessionId('intruder') })).rejects.toThrow('runtime owns')
     await expect(h.ctx.a2d2.bindMainSession({ cwd: h.path, issue: 112, mainSession: source.id, now: new Date() })).rejects.toThrow('already has main session')
   })
@@ -734,7 +744,7 @@ describe('task runtime over real DSH loop, JSONL persistence, query and workspac
     const calls = h.adapter.calls
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'paused' }], source: { kind: 'user' } }))
     await agent.whenIdle()
-    expect(h.adapter.calls).toBe(calls)
+    expect(h.adapter.calls).toBe(calls + 1)
     await h.runner.control(h.path, agent.id, 'resume')
     await agent.whenIdle()
     await h.ctx.a2d2.completeTask({ cwd: h.path, caller: agent.id, summary: 'accepted' })

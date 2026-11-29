@@ -132,9 +132,14 @@ it.for(['complete', 'partial'] as const)('hands off a %s real native child resul
     expect(await h.host.execution.childReceiptCommitted!(received, { ...receipt, callIds: [], pages: [] })).toBe(false)
     expect(await h.host.execution.childReceiptCommitted!(received, { ...receipt, cursor: receipt.cursor + 1 })).toBe(false)
     expect(await h.host.execution.childReceiptCommitted!(received, { ...receipt, pages: receipt.pages!.map(page => ({ ...page, session: { ...page.session, sessionId: 'unrelated-coordinator' } })) })).toBe(false)
-    expect(facts.sessions.find(row => row.role === 'retired')!.children[0]!.result).toBe('pending')
+    // The native settlement notice is now claimed by the regular host turn, so
+    // the runtime reports it consumed. Completion still requires the exact
+    // coordinator receipt asserted below and in the observation gate.
+    expect(facts.sessions.find(row => row.role === 'retired')!.children[0]!.result).toBe('consumed')
     expect(JSON.stringify(await new RuntimeHost(h.ctx).events(successor.id))).toContain('Original assistant verification passed')
-    expect((await new RuntimeHost(h.ctx).events(parent.id)).some(event => event.type === 'user/message' && event.data.source?.kind === 'subagent-settled')).toBe(false)
+    // The native settlement notice is now claimed by the regular parent turn;
+    // it is retained exactly once instead of being rejected in a pre-step.
+    expect((await new RuntimeHost(h.ctx).events(parent.id)).filter(event => event.type === 'user/message' && event.data.source?.kind === 'subagent-settled' && event.data.source.senderSessionId === child.childId)).toHaveLength(1)
     h.model.nextTool = { name: 'work_continuation_material', arguments: material }
     await h.app.execute({ type: 'task.continue', commandId: 'continue-already-received-child', ref, executionId: current.id, owner: current.owner, epoch: 2 }, operator)
     await fixtures.run(() => successor.whenIdle())
@@ -319,13 +324,15 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
       successor = h.ctx.agents.get(SessionId(current.session.sessionId))!
       await fixtures.run(() => successor.whenIdle())
       const relayed = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
-      expect(relayed.history.some(entry => entry.commandId.startsWith('automatic-wake:child-result:'))).toBe(true)
+      // The child-result relay is delivered by the normal scheduler path, not
+      // by an automatic-wake reservation inside a pre-step.
+      expect(relayed.events.find(event => event.id.startsWith('child-result:'))?.delivery).toMatch(/^(accepted|consumed)$/)
       expect(relayed.events.filter(event => event.id.startsWith('child-result:'))).toMatchObject([{ kind: 'result', acceptance: 'unassessed' }])
       await fixtures.run(() => h.app.reconcileControls())
       await fixtures.run(() => h.app.reconcileControls())
       const successorLog = await new RuntimeHost(h.ctx).events(successor.id)
       expect(successorLog.filter(event => event.type === 'user/message' && event.data.source?.kind === 'a2d2-work-child-result')).toHaveLength(1)
-      expect((await new RuntimeHost(h.ctx).events(SessionId(seed.execution.session.sessionId))).some(event => event.type === 'user/message' && event.data.source?.kind === 'subagent-settled')).toBe(false)
+      expect((await new RuntimeHost(h.ctx).events(SessionId(seed.execution.session.sessionId))).filter(event => event.type === 'user/message' && event.data.source?.kind === 'subagent-settled')).toHaveLength(1)
     } else await receiveChild(h, successor, resultChildId, 2, fixtures)
     if (mode === 'replace') {
       expect(await h.app.sessionChildRecovery(current.session, 'accept-replacement', seed.childId, 'replace', undefined, 2, signal!, 0, undefined, resultChildId)).toMatchObject({ status: 'completed', childStatus: 'replaced', replacement: { sessionId: resultChildId } })
@@ -351,14 +358,21 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
       await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 6000 }).toBe('waiting')
       const nextWait = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
       const oldNotice = nextWait.events.find(event => event.id.startsWith('child-result:'))!.nativeMessage!
-      const requests = (await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'assistant/message' || event.type === 'tool/call').length
       successor.followup(oldNotice as never)
       await fixtures.run(() => successor.whenIdle())
       await fixtures.run(() => h.app.reconcileControls())
+      const requests = (await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'assistant/message' || event.type === 'tool/call').length
       const afterReplay = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
-      expect(afterReplay.control).toEqual(nextWait.control)
+      // Native replays are admitted by the host now. The scheduler must not
+      // duplicate the relayed Task result or change the explicit wait meaning.
+      expect(afterReplay.control).toMatchObject({ action: nextWait.control!.action, commandId: nextWait.control!.commandId, yield: nextWait.control!.yield })
       expect(afterReplay.state).toBe('waiting')
-      expect((await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'assistant/message' || event.type === 'tool/call')).toHaveLength(requests)
+      expect(afterReplay.events.filter(event => event.id.startsWith('child-result:'))).toHaveLength(nextWait.events.filter(event => event.id.startsWith('child-result:')).length)
+      // This test itself replays the old Task envelope, so that id may appear
+      // twice as native input. The scheduler must not fabricate a new distinct
+      // child-result identity beyond the durable Task events.
+      const nativeChildResults = (await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'user/message' && event.data.source?.kind === 'a2d2-work-child-result').map(event => event.data.id as string)
+      expect(new Set(nativeChildResults).size).toBe(afterReplay.events.filter(event => event.id.startsWith('child-result:')).length)
       await h.app.execute({ type: 'task.control', commandId: 'explicit-user-pause-before-late-result', ref: seed.ref, executionId: current.id, owner: current.owner, epoch: 2, action: 'pause', text: 'User paused this Task' }, operator)
       await fixtures.run(() => h.app.reconcileControls())
       await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 6000 }).toBe('paused')
@@ -431,7 +445,8 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
       const resumed = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
       expect(resumed.events.filter(event => event.id.startsWith('child-result:'))).toHaveLength(2)
       expect(resumed.events.filter(event => event.id.startsWith('child-result:'))[1]!.delivery).toMatch(/^(delivered|consumed)$/)
-      expect((await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'user/message' && event.data.source?.kind === 'a2d2-work-child-result')).toHaveLength(2)
+      const lateNative = (await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'user/message' && event.data.source?.kind === 'a2d2-work-child-result').map(event => event.data.id as string)
+      expect(new Set(lateNative).size).toBe(2)
     }
     if (mode === 'replace') {
       expect(facts.sessions.flatMap(row => row.children).find(child => child.session.sessionId === seed.childId)).toMatchObject({ returned: true, attempt: { reason: 'interrupted' }, result: 'pending' })

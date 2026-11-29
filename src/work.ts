@@ -1,6 +1,5 @@
 import { supersededReminders } from './work-execution/reminders.ts'
-import { CONTINUE_AUTHORIZED_WORK } from './work-execution/guard.ts'
-import type { WorkGuardInput, WorkGuardOptions, WorkYield } from './work-execution/guard.ts'
+import type { WorkYield } from './work-execution/guard.ts'
 import { continuousBlocks } from './work-blocks.ts'
 import { screeningBasis, screeningKey, validateScreening, SCREENING_PENDING } from './work-screening.ts'
 import { workSessionTitles } from './work-session-titles.ts'
@@ -105,13 +104,10 @@ export class WorkApplication {
   private readonly discoverySchedule = new Map<string, { version: number; persisted: string; next: string }>()
   /** User-triggered source reads currently running; the scheduled pass yields to them. */
   private readonly screeningJobs = new Map<string, Promise<void>>()
-  private readonly executionGuardEnabled: boolean
   private refreshCount = 0
-  constructor(readonly directory: string, readonly host: WorkHost, readonly source?: GitHubSourcePort, readonly planner?: WorkPlanner, readonly guardOptions: WorkGuardOptions = {}) {
+  constructor(readonly directory: string, readonly host: WorkHost, readonly source?: GitHubSourcePort, readonly planner?: WorkPlanner) {
     if (!isAbsolute(directory)) throw new Error('Work record directory must be absolute')
     this.dao = WorkDao.forDirectory(directory)
-    this.executionGuardEnabled = guardOptions.enabled !== false && !!this.host.execution?.connectGuard
-    this.host.execution?.connectGuard?.((sessionId, input) => this.guardExecution(sessionId, input))
     this.host.execution?.connectObservation?.(async requested => {
       const state = await this.load()
       const current = state.executions.find(item => item.id === requested.id && sameTask(item.ref, requested.ref))
@@ -127,19 +123,6 @@ export class WorkApplication {
         && current.retired?.some(old => old.operationId === operation.operationId && old.epoch === requested.epoch && sameSession(old.session, requested.session))
       if (!exact && !sealing) throw new WorkExecutionError('stale-execution-authority', 'Observation scope is stale for this coordinator epoch')
       return sealing ? [...task.sessions, { session: current.session, purpose: 'related' as const }] : task.sessions
-    })
-    this.host.execution?.connectStepBoundary?.(async sessionId => {
-      const state = await this.load()
-      const initial = state.executions.find(item => item.session.sessionId === sessionId)
-      // A finished/held business turn still owns its final result and answer.
-      // Its next turn will go through ordinary admission rather than this cache.
-      if (!initial || isTaskCompleted(taskAt(state, initial.ref)) || ['waiting', 'paused'].includes(initial.state)
-        || initial.control?.status === 'accepted' && initial.control.action !== 'resume') return true
-      if (continuationInFlight(initial) || initial.continuationBlocked) return false
-      if (!effectiveContinuationPolicy(state, initial)?.enabled) return true
-      await this.observeContinuation(initial.id)
-      const current = (await this.load()).executions.find(item => item.id === initial.id)!
-      return !continuationInFlight(current) && !current.continuationBlocked
     })
     this.host.execution?.connect(async (sessionId, messages = []) => {
       const mayAdvance = (execution: import('./work-types.ts').WorkExecution | undefined) => !execution || (!isTaskCompleted(taskAt(state, execution.ref)) && continuousMayAdvance(state, execution) && !['accepted', 'creating', 'failed', 'waiting', 'paused'].includes(execution.state)
@@ -241,90 +224,7 @@ export class WorkApplication {
         }
         return false
       })
-    }, sessionId => this.conversationContext(sessionId), async sessionId => {
-      const execution = (await this.load()).executions.find(item => item.session.sessionId === sessionId)
-      return (execution?.events ?? []).flatMap(event => {
-        const message = event.nativeMessage
-        const source = message?.source
-        return pendingEvent(event) && message && typeof source === 'object' && source !== null && 'kind' in source && source.kind === 'user' ? [message] : []
-      })
-    })
-  }
-  /** Only the current authorized execution can receive a correction, never its history. */
-  private async guardExecution(sessionId: string, input: WorkGuardInput): Promise<string | undefined> {
-    if (input.kind === 'ingress') {
-      const execution = (await this.load()).executions.find(item => item.session.sessionId === sessionId)
-      if (execution?.actual) {
-        // Observe before the human turn can hide an as-yet unrecorded Stop
-        // behind a successful turn/end. This never acknowledges or resumes it.
-        try { await this.observeRuntimeFailure(execution.id) }
-        catch { /* Unavailable Task observation must not reject native conversation. */ }
-      }
-      return undefined
-    }
-    if (!this.executionGuardEnabled) return undefined
-    // Observe without the DAO writer lock. No maintenance/whenIdle calls here:
-    // this callback runs inside the exact Agent's stopping boundary.
-    const snapshot = await this.load()
-    const observed = snapshot.executions.find(item => item.session.sessionId === sessionId)
-    const facts = input.kind === 'stopping' && observed && this.host.execution?.observation ? await this.host.execution.observation(observed) : undefined
-    // The same authority checks run against the committed read and, only when
-    // corrections need saving, again against the transaction's fresh state.
-    const eligible = (state: WorkSnapshot) => {
-      const execution = state.executions.find(item => item.session.sessionId === sessionId)
-      if (!execution || isTaskCompleted(taskAt(state, execution.ref)) || continuousCompleted(state, execution)
-        || continuationInFlight(execution) || execution.continuationBlocked || execution.error
-        || execution.runtimeFailure && !execution.runtimeFailure.acknowledged
-        || ['accepted', 'creating', 'failed', 'paused'].includes(execution.state)
-        || execution.control?.action === 'pause' || execution.control?.action === 'end') return undefined
-      if (observed && (observed.id !== execution.id || observed.owner !== execution.owner || observed.epoch !== execution.epoch)) return undefined
-      const pendingExecutor = facts?.sessions.some(row => ['current', 'native-child'].includes(row.role) && (row.waitingHuman
-        || row.children.some(child => !child.returned && child.status === 'running')
-        || row.jobs.some(job => job.availability !== 'lost' && ['running', 'stopping'].includes(job.status))))
-      if (pendingExecutor) return undefined
-      const waiting = execution.control?.action === 'wait' || execution.state === 'waiting' && execution.control?.action !== 'resume'
-      const ownWait = execution.control?.action === 'wait' && execution.control.commandId.startsWith('tool:')
-      if (waiting && (!ownWait || execution.control?.yield && execution.control.yield.reason !== 'internal' && !(input.kind === 'stopping' && input.recheckWait))) return undefined
-      if (input.kind === 'resume') {
-        if (waiting || !continuousMayAdvance(state, execution) || execution.executionGuard?.exhausted) return undefined
-        return execution
-      }
-      // A status turn may recheck an old wait, then confirm the same real blocker.
-      // Honor only the exact successful structured control observed this turn;
-      // history alone must not suppress the first recheck.
-      if (waiting && execution.control?.yield && input.currentWaitCommand === execution.control.commandId) return undefined
-      if (input.answerOnly || waiting && !input.recheckWait && execution.control?.status !== 'accepted') return undefined
-      if (!waiting && !continuousMayAdvance(state, execution)) return undefined
-      if (execution.executionGuard?.exhausted && !input.progress.some(key => !execution.executionGuard!.progress.includes(key))) return undefined
-      return execution
-    }
-    if (!eligible(snapshot)) return undefined
-    // startup/resume/compact only prepare a prompt for the next legal input.
-    // They never update the correction budget or need the global writer lock.
-    if (input.kind === 'resume') return CONTINUE_AUTHORIZED_WORK
-    return this.dao.transaction(async state => {
-      const execution = eligible(state)
-      if (!execution) return undefined
-      const guard = execution.executionGuard ??= { corrections: 0, progress: [] }
-      const fresh = input.progress.filter(key => !guard.progress.includes(key))
-      if (fresh.length) {
-        guard.progress.push(...fresh)
-        guard.corrections = 0
-        delete guard.exhausted
-        return undefined
-      }
-      if (guard.exhausted) return undefined
-      if (guard.corrections < (this.guardOptions.maxCorrections ?? 2)) {
-        guard.corrections++
-        return CONTINUE_AUTHORIZED_WORK
-      }
-      guard.exhausted = true
-      execution.control = { commandId: `guard:${execution.id}:${execution.epoch}`, action: 'wait', status: 'accepted',
-        reason: `运行器已 ${guard.corrections} 次要求执行下一步，仍未观察到新的实际工具结果。任务未完成；自动纠正已停止，需检查本次会话为何没有执行。` }
-      const managed = continuousOwner(state, execution.ref)
-      if (managed) { delete managed.item.resumeRequested; delete managed.item.explicitResumeRequested; managed.item.reason = execution.control.reason }
-      return undefined
-    })
+    }, sessionId => this.conversationContext(sessionId))
   }
   /** Inform native conversations without changing Task state or coordinator identity. */
   private async conversationContext(sessionId: string): Promise<string | undefined> {
@@ -450,7 +350,7 @@ export class WorkApplication {
     const execution = state.executions.find(item => sameSession(item.session, session))
     if (!execution) return this.coordinatorUnavailable(session)
     if (action === 'status') return { status: 'completed', task: taskAt(state, execution.ref), bindings: state.externalBindings.filter(item => sameTask(item.ref, execution.ref)), sourceIssues: sourceIssuesAt(state, execution.ref), execution, executionRuntime: this.host.execution?.status(execution) ?? 'inactive' }
-    if (action === 'wait' && this.executionGuardEnabled && !yieldInfo) return failed('wait-details-required', '等待前请给出 yield_reason、checked_facts 和 wake_condition。读取资料、核实证据或检查误设等待属于当前工作，请直接执行。')
+    if (action === 'wait' && !yieldInfo) return failed('wait-details-required', '等待前请给出 yield_reason、checked_facts 和 wake_condition。读取资料、核实证据或检查误设等待属于当前工作，请直接执行。')
     if (action === 'wait' && yieldInfo) {
       if (yieldInfo.reason === 'internal') return failed('wait-actionable', '读取资料、核实证据和检查自己的等待都属于当前工作。请立即执行下一项检查；无需用户说“继续”。')
       if (yieldInfo.reason === 'executor') {
@@ -1416,11 +1316,24 @@ export class WorkApplication {
         const delegated = modelOwnedWait(state, current) && current.control?.yield?.reason === 'executor' && !!current.control.yield.executor && sameSession(current.control.yield.executor, notice.child)
         const active = continuousMayAdvance(state, current) && ['ready', 'running'].includes(current.state) && (!current.control || current.control.action === 'resume')
         if (!delegated && !active) continue
-        const delivery = await host.deliver(current, event)
-        await this.sourceTransaction(async state => {
-          const latest = state.executions.find(item => item.id === current.id)!
-          if (latest.epoch === current.epoch && sameSession(latest.session, current.session)) latest.events.find(event => event.id === id)!.delivery = delivery
+        // Serialize with ensureExecution's per-execution lease. Without the
+        // removed pre-step gate, two concurrent reconciles could otherwise both
+        // observe a missing native delivery and insert the same event twice.
+        const delivery = await withFileLock(join(this.directory, `${current.id}.execution`), async () => {
+          const latestState = await this.load()
+          const latest = latestState.executions.find(item => item.id === current.id)
+          if (!latest || latest.owner !== current.owner || latest.epoch !== current.epoch || !sameSession(latest.session, current.session)
+            || isTaskCompleted(taskAt(latestState, latest.ref)) || latest.control?.action === 'end' || continuationInFlight(latest)) return undefined
+          const pending = latest.events.find(item => item.id === id)
+          if (!pending || !pendingEvent(pending)) return undefined
+          const delivered = await host.deliver(latest, pending)
+          await this.sourceTransaction(async state => {
+            const row = state.executions.find(item => item.id === current.id)
+            if (row && row.epoch === latest.epoch && sameSession(row.session, latest.session)) row.events.find(item => item.id === id)!.delivery = delivered
+          })
+          return delivered
         })
+        if (!delivery) continue
       }
     }
   }

@@ -161,7 +161,7 @@ it.each(['wait', 'pause'] as const)('replaces a continuous %s Session without ac
     const projectId = connected.project!.id, sourceId = connected.source!.id
     await query({ type: 'source.issues', projectId, sourceId, page: 1, perPage: 20, assignee: '@me', state: 'open', refresh: true })
     const options = (await query({ type: 'source.execution-options', projectId, sourceId })).executionOptions!
-    h.model.nextTool = { name: 'work_control', arguments: { action, text: 'Keep explicit business hold across session replacement' } }
+    h.model.nextTool = { name: 'work_control', arguments: { action, text: 'Keep explicit business hold across session replacement', ...(action === 'wait' ? { yield_reason: 'human', checked_facts: ['LF must decide whether to resume'], wake_condition: 'LF explicitly resumes' } : {}) } }
     await execute({ type: 'continuous.configure', commandId: 'enable', projectId, sourceId, expectedVersion: 0, assignee: '@me', labels: ['bug'], resource: options.resources[0]!.ref, model: options.defaults.model, agentPreset: options.defaults.agentPreset, permissionPreset: options.defaults.permissionPreset, enabled: true })
     const active = (await query({ type: 'continuous.status', projectId, sourceId })).continuousRule!
     const ref = active.active!
@@ -199,7 +199,9 @@ it.each(['wait', 'pause'] as const)('replaces a continuous %s Session without ac
     await fixtures.run(() => parent.whenIdle())
     const log = await new RuntimeHost(h.ctx).events(parent.id)
     expect(log.filter(event => event.type === 'user/message' && event.data.source?.kind === 'subagent-settled' && event.data.source.senderSessionId === child.childId)).toHaveLength(1)
-    expect(log.some(event => event.type === 'user/message' && event.data.id === unrelated.id)).toBe(false)
+    // Injected automatic input is claimed by the same native turn and is never
+    // dropped by an in-loop gate. The scheduler does not fabricate Task input.
+    expect(log.filter(event => event.type === 'user/message' && event.data.id === unrelated.id)).toHaveLength(1)
     const intakeRule = (await query({ type: 'continuous.status', projectId, sourceId })).continuousRule!
     expect(intakeRule.slots ?? []).toEqual(beforeRule.slots ?? [])
     expect(intakeRule.items[0]!.resumeRequested).toBeUndefined()
@@ -305,7 +307,7 @@ it.each([
   const fixtures = new ExecutionFixtures()
   let release = () => {}
   try {
-    const h = await fixtures.mount(await fixtures.root(), 'read-only', true)
+    const h = await fixtures.mount(await fixtures.root(), 'read-only')
     const app = new WorkApplication(h.app.directory, h.host, source)
     const execute = (command: unknown) => fixtures.run(async () => completed(await app.execute(command, actor)))
     const query = (request: unknown) => fixtures.run(async () => completed(await app.query(request, actor)))
@@ -411,8 +413,8 @@ it.each([
   const fixtures = new ExecutionFixtures()
   let release = () => {}
   try {
-    const h = await fixtures.mount(await fixtures.root(), 'read-only', true)
-    const app = new WorkApplication(h.app.directory, h.host, source, undefined, { enabled: scanWhileRunning })
+    const h = await fixtures.mount(await fixtures.root(), 'read-only')
+    const app = new WorkApplication(h.app.directory, h.host, source)
     const execute = (command: unknown) => fixtures.run(async () => completed(await app.execute(command, actor)))
     const query = (request: unknown) => fixtures.run(async () => completed(await app.query(request, actor)))
     const connected = await execute({ type: 'source.connect', commandId: 'connect-stop', githubProject: { owner: 'example', type: 'org', number: 1 } })
@@ -439,11 +441,11 @@ it.each([
     await fixtures.run(() => agent.whenIdle())
     const stopped = await h.host.execution.failure!(first)
     expect(stopped).toMatchObject({ userCancelled: true, message: expect.stringContaining('Last model turn ended aborted') })
-    if (previouslyObserved) {
-      await fixtures.run(() => app.reconcileControls())
-      expect((await query({ type: 'task.detail', ref })).execution!.runtimeFailure).toEqual(stopped)
-      expect((await query({ type: 'continuous.status', projectId, sourceId })).continuousRule!.slots).not.toContainEqual(ref)
-    }
+    // Input is no longer observed inside a pre-step. The scheduler observes the
+    // native Stop on its own pass before the human status turn.
+    await fixtures.run(() => app.reconcileControls())
+    expect((await query({ type: 'task.detail', ref })).execution!.runtimeFailure).toEqual(stopped)
+    expect((await query({ type: 'continuous.status', projectId, sourceId })).continuousRule!.slots).not.toContainEqual(ref)
     h.model.nextTool = { name: 'hold_user_stop', arguments: {} }
     agent.followup(createUserMessage({ content: [{ type: 'text', text: '现在是什么状态？只回答状态。' }], source: { kind: 'user' } }))
     await vi.waitFor(() => expect(entered).toBe(2))
@@ -457,8 +459,7 @@ it.each([
     expect(during.runtimeFailure).toEqual(stopped)
     const duringRule = (await query({ type: 'continuous.status', projectId, sourceId })).continuousRule!
     expect(duringRule.items[0]).toMatchObject({ state: 'blocked', reason: stopped!.message })
-    if (!previouslyObserved && scanWhileRunning) expect(duringRule.slots).toContainEqual(ref)
-    else expect(duringRule.slots).not.toContainEqual(ref)
+    expect(duringRule.slots).not.toContainEqual(ref)
     expect(duringRule.items[0]!.resumeRequested).toBeUndefined()
     expect(agent.status).toBe(scanWhileRunning ? 'running' : 'idle')
     expect(h.model.requests).toHaveLength(requests)
@@ -576,12 +577,14 @@ it('ends a real running root and native child through public cancellation, retai
     expect(detail.task).toEqual(taskBefore)
     expect(detail.task!.completion).toBeUndefined()
     expect(detail.execution!.events).toEqual(expect.arrayContaining(execution.events))
-    expect(detail.execution!.events).toContainEqual(expect.objectContaining({ delivery: 'accepted', acceptance: 'unassessed', nativeMessage: expect.objectContaining({ source: expect.objectContaining({ kind: 'subagent-settled', senderSessionId: child.childId }) }) }))
     expect(h.ctx.jobs.get(jobIds[0]!, parent.id).status).toBe('completed')
     expect(h.ctx.jobs.get(jobIds[1]!, parent.id).status).toBe('killed')
     expect(h.ctx.jobs.readAt(jobIds[0]!, 0, parent.id).chunks.map(chunk => chunk.text).join('')).toContain('unconsumed terminal evidence')
     const persisted = await fixtures.run(() => h.ctx.sessionController.inspect(parent.id))
     expect(persisted.events.slice(0, beforeLog.length)).toEqual(beforeLog)
+    // The native settlement notice stays in the session log exactly once; it is
+    // not fabricated into a Task input event by an in-loop observer.
+    expect(persisted.events.filter(event => event.type === 'user/message' && event.data.source?.kind === 'subagent-settled' && event.data.source.senderSessionId === child.childId)).toHaveLength(1)
     expect(persisted.events.some(event => event.type === 'tool/call' && event.data.name === 'job_output')).toBe(false)
     expect(persisted.events.some(event => event.type === 'turn/end' && event.data.reason.kind === 'aborted')).toBe(true)
     expect(other.session.snapshotEvents().some(event => event.type === 'turn/end' && event.data.reason.kind === 'aborted')).toBe(false)
