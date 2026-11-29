@@ -229,17 +229,20 @@ it('starts through the production plugin Context with real execution services an
   const execution = completed(started.body).execution!
   const agent = ctx.agents.get(SessionId(execution.session.sessionId))!
   await agent.whenIdle()
-  // The deterministic provider only replies with text. Production defaults
-  // correct that twice in the same turn without creating another kickoff.
-  expect(model.requests).toHaveLength(3)
+  // The deterministic provider replies with text. With in-loop steering removed
+  // (#376) the turn ends normally after one request instead of being corrected
+  // twice into extra requests.
+  expect(model.requests).toHaveLength(1)
   expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(1)
   expect(agent.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.id === `kickoff:${execution.id}`)).toHaveLength(1)
-  expect((await call(server, { kind: 'query', value: { type: 'task.execution', ref } })).body).toMatchObject({ execution: { executionGuard: { corrections: 2, exhausted: true } } })
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/end' && event.data.reason?.kind === 'blocked')).toHaveLength(0)
+  const guarded = await call(server, { kind: 'query', value: { type: 'task.execution', ref } })
+  expect(guarded.status === 200 && guarded.body.status === 'completed' && guarded.body.execution?.executionGuard).toBeUndefined()
   expect(model.requests[0]).toMatchObject({ provider: 'contract', model: 'selected' })
   expect(ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'contract', model: 'default' })
   expect((await call(server, command)).body).toMatchObject({ execution: { id: execution.id, session: execution.session } })
   await agent.whenIdle()
-  expect(model.requests).toHaveLength(3)
+  expect(model.requests).toHaveLength(1)
   expect(await ctx.sessionPersistence.list()).toHaveLength(1)
 })
 

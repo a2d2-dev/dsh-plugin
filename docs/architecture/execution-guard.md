@@ -1,92 +1,67 @@
-# 对话执行护栏
+# 对话执行、调度侧准入与工具授权
 
 ## 背景
 
-#309 记录了一个具体失败：任务尚未完成，用户追问状态，模型承认自己误设等待，却仍要求用户再说“继续”。旧动态提示无条件强调“人工对话不恢复自动调度”“等待后结束本轮”，没有说明模型如何纠正自身错误。#312 优先修复这条对话路径与不必要的术语。
+#376 的生产日志（2097 个会话、21,435 个 `turn/end`）显示 `blocked` 14,825 次（69.2%），其中 99.68% 没有模型步骤，93.2% 是重复投递同一条消息。
+
+根因不在模型，而在 DSH 的准入契约：`agent/pre-step` 的 claim 已把消息从 durable inbox 取出；返回 `{ kind: 'reject' }` 后，该消息按契约永久结束，既不会重投，也没有 unclaim API。任何插件都不可能在 pre-step 内安全地执行“暂不处理、稍后再投”的业务策略。旧实现又用 `agent/turn-stopping` + `agent.steer()` 补偿，进一步制造空轮和消息丢失。
 
 ## 目标与范围
 
-活动任务收到状态询问后简答并继续原授权内的工作；模型自己的错误等待可以核实、纠正。用户暂停、停止、只回答及真实阻塞保留。缺少可自行读取的证据不能直接当成外部阻塞。
+- 删除 A²D² 在 `agent/pre-step` 内的业务门禁、inbox 写和 pre-step reject。
+- 删除 `agent/turn-stopping` 纠正与 `agent.steer()` 催促。
+- 准入保留为调度侧 API；业务授权留在工具调用层。
+- 不再有 `turn/end blocked`，不再有被 reject 后丢失的 claimed 消息。
 
-只作用于现有 WorkApplication 当前处理会话，不接管普通会话或历史会话，不增加另一套 Task 状态机，不创建 Goal，不修改 DSH 核心，不把 Full access 当成额外业务授权。新增设置页与会话页签不在本次范围。
+非目标：事件表、调度器、对账器、run token（Phase 1）；不修改 DSH 宿主；不改生产 profile。
 
 ## 架构
 
-DSH adapter 观察实际人工输入、工具结果和准备结束的轮次。WorkApplication 依据当前执行与控制记录判断是否需要纠正。纠正经公开 `agent.steer()` 加入同一轮，不用浏览器轮询或额外模型调度器。
-
 | 位置 | 职责 | 数据归属 |
 | --- | --- | --- |
-| `work-execution/dsh-host.ts` | 接收公开事件、识别当前人工意图、观察真实工具结果、投递纠正提示 | DSH 会话日志 |
-| `work-execution/guard.ts` | 输入与等待协议、简洁行动指令 | 无独立存储 |
-| `work.ts` | 核对当前任务范围、等待来源、运行条件和纠正次数 | 原 Work DAO 的 Execution |
-| `work-execution/tools.ts` | 既有 `work_control wait` 接收具体等待原因与恢复条件 | 原 Execution.control |
-| `work-organization-tools.ts` | 沿用 `work_related_issue` 读取已接受的依赖 | 原来源观察记录 |
+| `work-execution/dsh-host.ts` | 保存 admission 策略；`admit()` 只做调度判断；不做 pre-step 过滤；维护窄范围工具限制 | DSH 会话、Work DAO |
+| `work.ts` | 调度器状态与业务准入（owner、epoch、完成、暂停、等待、接续）；交付与唤醒 | 原 Work DAO 的 Execution |
+| `work-execution/tools.ts` | 工具调用时校验当前 Session、协调者身份、epoch 和等待证据 | 原 Execution.control |
+| `work-execution/guard.ts` | 只保留结构化等待 `WorkYield` | 无独立存储 |
 
-输入经过当前会话授权检查后进入 DSH；若模型仅解释或更新状态便准备结束，护栏判断是否还能推进。默认最多纠正两次；重复结果与单纯记账不能不断补充次数。到达上限后保留具体运行问题与未完成状态，不能谎报完成。
+### `admit()` 契约
 
-恢复提示只随下一次已获准的输入注入。打开或恢复会话对象本身不启动工作。工具调用和材料可以写入诊断记录，但用户回复只需说明结果、动作和具体阻塞。
+```ts
+admit(sessionId: string, messages?: readonly NativeWorkMessage[]): Promise<WorkAdmission | undefined>
+```
 
-会话 startup/resume/compact 的检查只读取 DAO 已提交快照并准备提示，不获取 `work-v3.json` 的全局写锁。停止轮次先用同一规则检查当前任务、暂停、结束、等待、真实在途执行及预算耗尽等条件；无需修改时直接返回。只有实际工具进展或纠正次数需要保存时才开启事务，并在锁内重新核对当前 execution 身份、owner、epoch 与控制状态，防止排队期间发生暂停或交接后仍写入旧执行。该边界使无写入需要的会话恢复不再受其他写者或遗留空锁阻塞；不接管或删除锁，也不吞掉真实写入失败。见 #365、#333。
+- `undefined`：Session 不在 A²D² 的执行范围内，准入不适用。
+- `true` / `false`：当前调度是否允许该输入/继续。
+- `MaintenanceAdmission`：精确的接续维护步骤（material/collect/receive/settle）。
+- 不 claim、不改 inbox、不唤醒 Agent。它可以持久化准入/恢复决定（例如记录自动输入或标记 resume），但交付和唤醒仍由调度器执行。调用方必须在投递前自行决定是否交付。
+- 没有生产调用方时它就是显式 API；Phase 1 的调度器会使用它。不要把它重新挂回 pre-step。
 
-## 使用与验证
+### 消息与授权
 
-### 接入
+- DSH claim 后的消息一律进入模型轮次；A²D² 不再拒绝或改写 claimed 消息。
+- 业务动作仍由工具层授权：`work_control` 校验当前协调者、epoch、控制状态和结构化等待；已完成、暂停、等待、历史会话和交接维护不会被工具越权推进。
+- 接续维护使用 `tools.guard`：由 `deliver()` 交付的精确 `a2d2-work-maintenance` 请求只允许对应维护工具（material → `work_continuation_material`，receive → `work_continuation_received`，collect → `job_output`）。同一轮若交付了业务输入，则解除该窄范围限制。它只限制工具，不拒绝输入。
+- `work_control wait` 的 `yield_reason`、`checked_facts`、`wake_condition` 校验与 `internal` / 未核实 executor 的拒绝保持不变，且不再受已废弃的 `executionGuard` 开关影响。
 
-按仓库既有流程构建和安装插件：
+## 已废弃配置
+
+`a2d2-work` 仍接受 `executionGuard` 与 `guardMaxCorrections` 以兼容既有 profile，但两者已是 no-op；启用时加载日志会输出一次弃用警告。`task.execution.executionGuard` 字段只为读取旧快照保留，不再增长。
+
+## 验证
 
 ```sh
-pnpm install --frozen-lockfile
 pnpm typecheck
 pnpm test
-pnpm pack --pack-destination .local/release
+pnpm build
 ```
 
-使用 DSH 当前 profile 的插件管理入口安装生成的包，并按实例已有方式重启。旧会话对象需重新加载才能使用新的回调。`a2d2-work` 插件配置支持 `executionGuard` 与 `guardMaxCorrections`；默认启用、两次，关闭不改变任务授权。查看页面不会自行恢复任务。
+静态回归在 `tests/no-in-loop-gate.spec.ts`：
 
-### 状态追问与模型误设等待
+- 扫描 `src/`（排除 legacy disabled 的 `src/task-runtime/**`）。
+- 断言没有 pre-step / turn-stopping 注册、没有 `kind: 'reject'`、没有任何原生 inbox 写（`remove/splice/clear`）。
+- `sealInput()` 以只读日志位置确定 source intake 边界：新 seal 取当前日志 head + 1，调用方把该 seq 持久化到 continuation operation；旧的 marker 只读复用。崩溃发生在保存前时会保守前移边界，不丢 payload，也不写 inbox。
 
-在当前处理会话发送“没看懂，现在需要我做什么呢？”或“到底是什么状态”。若原任务仍有可执行工作，应出现简短回复和真实工具动作。模型自行设置的旧等待先核查依赖，再通过既有 `work_control resume` 纠正；仅显示“已接受”或“将继续”不是通过。
+## 相关记录
 
-数据走向：人工消息 → DSH `agent/pre-step` → 当前任务上下文 → 模型与工具 → `agent/turn-stopping` → 必要时同轮纠正。用正式日志中的工具调用、成功结果和实际产物确认，而非只看回复文案。
-
-### 真实等待与用户停止
-
-模型使用 `work_control wait` 时提供 `yield_reason`、`checked_facts`、`wake_condition`。`internal` 表示仍可自行检查，会返回行动提示；`human` 或 `external` 说明缺什么和何时恢复；`executor` 需要能核实的准确子会话或作业。旧记录仍可读取，不能因为升级就批量解除等待。
-
-发送“只回答当前状态，不要继续执行”，应得到回答且不被护栏追加执行。人工暂停、已结束队列、已完成任务和交接维护同样不被纠正成业务执行。
-
-### 自动输入排在人工消息之前（#315）
-
-会话对话与 Task 当前主会话归属分别判断。#315 修复人工消息被队首自动输入挡住的路径；#320 在其上增加下述模型等待唤醒规则，暂停、人工等待和其他自动来源继续保留各自的准入与路由。
-
-真实 DSH Inbox 每轮只领取一条 next-turn；pre-step 拒绝队首自动消息会停止整个驱动。adapter 在原准入拒绝后，使用公开 Inbox.remove 将已有 source.kind=user 的完整人工消息按原顺序送入本次对话。被拒自动输入沿用原 Task 事件或宿主生产者恢复路径，不混入人工模型请求。人工消息不改变 wait/pause/end、owner/epoch、完成事实、持续槽位或准确维护范围。没有新增定时器、Goal 或统一宿主工具限制。
-
-回归使用真实 Agent loop、durable Inbox 和 JSONL：两条自动消息前置、两条人工消息后置，在 waiting/paused 时人工各消费一次、自动保持原控制且原载荷保留；退役和已完成会话仍可回应人工，但 Task 修改和恢复被拒绝。重复恢复检查不新增空轮或重复投递。
-
-### 模型等待收到结果后继续（#320）
-
-当前处理会话用 `work_control wait` 保存 `external` 或 `executor` 等待后，准确结果通知或定时复查可进入观察轮次。等待已接受、尚未由恢复流程应用时，同样保留这个观察入口，避免快速返回的作业结果被搁置。事务内再次核对准确等待命令，期间新接受的暂停或结束不会被覆盖。人工设置的等待、旧无结构等待、`human` 等待、显式暂停／结束、已完成任务、退役／未接任会话和交接维护不因此取得业务执行权限。
-
-| 等待 | 可唤醒输入 | 准入事实 |
-| --- | --- | --- |
-| external | schedule、a2d2-github-watch | 原生定时复查，或由 GitHub watcher 对已登记关注发出的更新；watcher 负责 repo/pr 来源与去重 |
-| executor 作业 | tool-jobs、schedule | 作业通知中的原生 job ID 与等待一致；当前观察证明准确 owner 的作业已完成／失败／终止、结果尚未交付且未丢失；定时复查允许作业仍在运行 |
-| executor 子会话 | subagent-settled、schedule | 当前原生子会话的最新结算与完整通知信封一致；定时复查允许条件仍未满足 |
-
-获准时，执行控制记为已应用的 resume，状态记为 running，并以通知 ID 保存唤醒历史。同一已准入通知不能在模型再次等待后重复唤醒。此处不读取或消费 job 输出、不确认验收；模型进入后仍需用 `job_output` 等工具收取结果、执行后续动作，或重新登记真实等待。
-
-持续队列中的等待项仍需原有槽位。有效通知只请求重新调度、记录同一通知 ID 并保留原始载荷，调度器取得槽位后继续投递；消费并再次等待后，重放原通知不会重复请求恢复。无关自动消息不请求恢复人工等待或模型等待。该路径不新增 Goal、计时器或后台轮询。
-
-回归包含真实 LocalJobs → 原生完成／失败通知 → AgentLoop／Inbox → job_output → 文件读写；真实 continuable 子会话结算后写文件；外部与执行者定时复查、再次等待、重复通知，以及人工等待、暂停、完成、退役和维护边界。测试记录见 [#320 自动等待恢复](../verification/issue-320-automatic-wait-resume.md)。
-
-### 无进展上限
-
-反复纯文本结束、只更新状态或重复读取相同结果，不能无限续跑。达到上限后查询 `task.execution` 可见 `executionGuard` 与具体控制原因；任务验收仍为未完成。新进展必须来自实际结果，不能通过新一轮、重载插件或改写进度文字重置限制。
-
-回归入口：
-
-```sh
-pnpm exec vitest run tests/work-execution-guard.spec.ts tests/work-execution.spec.ts
-```
-
-真实供应商验收与确定性回归分开记录。该机制能纠正可观察的停顿，并不声称能证明任意工具动作都有业务价值，也不保证所有自然语言暂停表达均能由模式识别覆盖。
+- 历史实现见 #309、#312、#315、#320、#341；这些行为已被 #376 Phase 0 替换，不能按旧文档期待 steer 或 blocked 轮次。
+- `admit()` 必须保持“不唤醒、不 claim”；#365、#333 的锁边界仍适用于其内部 DAO 写入。

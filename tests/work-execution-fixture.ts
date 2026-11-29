@@ -64,10 +64,10 @@ export class ExecutionFixtures {
       return path
     })
   }
-  mount(path: string, permissionPreset = 'workspace-write', executionGuard = false) {
+  mount(path: string, permissionPreset = 'workspace-write') {
     return this.run(async () => {
       if (!this.roots.has(path)) throw new Error('Execution fixture does not own this directory')
-      const h = await mountExecution(path, permissionPreset, ctx => this.contexts.add(ctx), executionGuard)
+      const h = await mountExecution(path, permissionPreset, ctx => this.contexts.add(ctx))
       this.trackApplication(h.app)
       return h
     })
@@ -157,7 +157,7 @@ export class Model extends LlmAdapter {
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
-export async function mountExecution(path: string, permissionPreset = 'workspace-write', register: (ctx: Context) => void = () => {}, executionGuard = false) {
+export async function mountExecution(path: string, permissionPreset = 'workspace-write', register: (ctx: Context) => void = () => {}) {
   const ctx = new Context()
   register(ctx)
   await ctx.plugin(LlmRuntime)
@@ -203,8 +203,6 @@ export async function mountExecution(path: string, permissionPreset = 'workspace
   await ctx.plugin(A2d2Service, { root: path })
   const workspace = await ctx.workspaceRegistry.create(path)
   const host = new DshWorkHost(ctx, 'runtime')
-  // Legacy host tests use a text-only model; guard-on behavior has its own real AgentLoop suite.
-  if (!executionGuard) host.execution.connectGuard = undefined
   const app = new WorkApplication(join(path, 'work'), host)
   return { ctx, model, host, app, workspace }
 }

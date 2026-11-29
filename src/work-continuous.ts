@@ -28,7 +28,7 @@ export function continuousCompleted(state: WorkSnapshot, execution: WorkExecutio
   const task = state.tasks.find(task => task.id === execution.ref.taskId && task.projectId === execution.ref.projectId)
   return owner.item.state === 'completed' || (task?.progress?.stage === 'done' && task.progress.specificationVersion === task.specification.version)
 }
-/** The native pre-step and per-session maintenance guard use the same durable slot. */
+/** Scheduler-side admission and the per-session maintenance guard share the same durable slot. */
 export function continuousMayAdvance(state: WorkSnapshot, execution: WorkExecution): boolean {
   const owner = continuousOwner(state, execution.ref)
   if (execution.control?.action === 'end' || owner?.item.end) return false

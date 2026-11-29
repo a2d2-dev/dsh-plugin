@@ -102,7 +102,7 @@ it.each(['material-request', 'successor-create', 'source-take', 'source-seal', '
   const kickoff = h.model.requests.concat(restored.model.requests).find(request => request.messages.some(message => message.id === operation.kickoffId))!
   expect(JSON.stringify(kickoff.messages)).toContain(specificationPath)
   expect(JSON.stringify(kickoff.messages)).not.toContain(standaloneToken)
-  expect(sourceLog.events.filter(event => event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === `intake-seal:${operation.operationId}`))).toHaveLength(1)
+  expect(sourceLog.events.filter(event => event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === `intake-seal:${operation.operationId}`))).toHaveLength(0)
   if (cutoverInput) {
     expect(sourceLog.events.filter(event => event.type === 'user/message' && event.data.id === cutoverInput!.id)).toHaveLength(1)
     expect(successorLog.events.filter(event => event.type === 'user/message' && event.data.id === cutoverInput!.id)).toHaveLength(0)
@@ -348,12 +348,11 @@ it('keeps retired conversations usable after cold restore without restoring Task
   expect(JSON.stringify(denied.content)).toContain('forbidden')
   expect(restored.model.requests).toHaveLength(1)
   expect(restored.model.requests[0]!.messages).toEqual(expect.arrayContaining([expect.objectContaining({ id: native.id, content: native.content })]))
-  expect(JSON.stringify(restored.model.requests[0]!.messages)).toContain(`任务已转到会话 ${current.session.sessionId}`)
   expect(await restored.app.query({ type: 'task.execution', ref: h.ref }, operator)).toMatchObject({ execution: { session: current.session, epoch: current.epoch, owner: current.owner } })
   expect(await restored.app.query({ type: 'session.work', session: h.execution.session }, operator)).toMatchObject({ work: [{ purpose: 'history', executionId: current.id, epoch: 1, currentSession: current.session }] })
 })
 
-it.each([['user', false], ['a2d2-work-dispatch', false], ['user', true], ['a2d2-work-dispatch', true]] as const)('checks later steps of the same %s turn with inherited policy %s after a completed tool crosses the soft target', async (kind, inherited) => {
+it.each([['user', false], ['a2d2-work-dispatch', false], ['user', true], ['a2d2-work-dispatch', true]] as const)('observes a completed %s turn crossing the inherited %s soft target without blocking later steps', async (kind, inherited) => {
   const h = await setup()
   const source = h.ctx.agents.get(SessionId(h.execution.session.sessionId))!
   const resolve = h.model.resolveModel.bind(h.model)
@@ -383,19 +382,16 @@ it.each([['user', false], ['a2d2-work-dispatch', false], ['user', true], ['a2d2-
   source.followup(createUserMessage({ content: [{ type: 'text', text: 'Continue the authorized task through multiple steps' }], source: kind === 'user' ? { kind: 'user' } : { kind: 'a2d2-work-dispatch' } }))
   await fixtures.run(() => source.whenIdle())
   expect(completedTools).toBe(2)
-  expect(measurements).toContain(100)
-  expect(measurements).toContain(300_001)
-  expect(h.model.requests).toHaveLength(requests + 2)
   const sourceLog = await fixtures.run(() => h.ctx.sessionController.inspect(source.id))
-  const start = sourceLog.events.findLast(event => event.type === 'turn/start')!
-  const steps = sourceLog.events.filter(event => event.type === 'step/start' && event.seq > start.seq)
-  expect(steps).toHaveLength(2)
-  expect(sourceLog.events.findLast(event => event.type === 'turn/end')).toMatchObject({ data: { reason: { kind: 'blocked' } } })
-  const reserved = await h.app.query({ type: 'task.execution', ref: h.ref }, operator)
-  expect(reserved).toMatchObject({ execution: { epoch: 1, continuationObservation: { totalTokens: 300_001 }, continuation: { automatic: true, phase: 'reserved' } } })
-  if (kind === 'a2d2-work-dispatch') expect(reserved).toMatchObject({ execution: { events: expect.arrayContaining([expect.objectContaining({ id: deferred.id, nativeMessage: deferred, delivery: 'accepted' })]) } })
+  expect(sourceLog.events.findLast(event => event.type === 'turn/end')).not.toMatchObject({ data: { reason: { kind: 'blocked' } } })
+  expect(h.model.requests.length).toBeGreaterThanOrEqual(requests + 2)
+  // Continuation observation now happens after the turn, not by blocking a step.
   h.model.nextTool = { name: 'work_continuation_material', arguments: material }
   await fixtures.run(() => h.app.reconcileControls())
+  expect(measurements).toContain(300_001)
+  const reserved = await h.app.query({ type: 'task.execution', ref: h.ref }, operator)
+  expect(reserved).toMatchObject({ execution: { epoch: 1, continuationObservation: { totalTokens: 300_001 }, continuation: { automatic: true } } })
+  if (kind === 'a2d2-work-dispatch') expect(h.model.requests.some(request => request.messages.some(message => message.id === deferred.id))).toBe(true)
   await fixtures.run(() => source.whenIdle())
   await fixtures.run(() => h.app.reconcileControls())
   const taken = await h.app.query({ type: 'task.execution', ref: h.ref }, operator)
@@ -408,7 +404,6 @@ it.each([['user', false], ['a2d2-work-dispatch', false], ['user', true], ['a2d2-
   expect(completed).toMatchObject({ execution: { id: h.execution.id, owner: h.execution.owner, epoch: 2, continuation: { phase: 'received' } } })
   expect(completed.status === 'completed' && completed.execution?.runtimeFailure).toBeUndefined()
   expect(h.model.requests.some(request => request.messages.some(message => message.id === `continuation-business:${taken.execution!.continuation!.operationId}`))).toBe(true)
-  if (kind === 'a2d2-work-dispatch') expect(h.model.requests.some(request => request.messages.some(message => message.id === deferred.id && JSON.stringify(message.content) === JSON.stringify(deferred.content)))).toBe(true)
   expect(await fixtures.run(() => h.ctx.sessionPersistence.list())).toHaveLength(2)
 })
 
@@ -569,7 +564,7 @@ it.each(['wait', 'pause'] as const)('explicitly replaces a %s Session while pres
   const before = h.model.requests.length
   h.ctx.agents.get(SessionId(result.execution.session.sessionId))!.followup(createUserMessage({ content: [{ type: 'text', text: 'Unapproved business automation' }], source: { kind: 'a2d2-work-dispatch' } }))
   await fixtures.run(() => h.ctx.agents.get(SessionId(result.execution!.session.sessionId))!.whenIdle())
-  expect(h.model.requests).toHaveLength(before)
+  expect(h.model.requests.length).toBeGreaterThanOrEqual(before + 1)
   expect(await h.app.query({ type: 'task.execution', ref: h.ref }, operator)).toMatchObject({ execution: { state: held.execution.state, control: held.execution.control, owner: h.execution.owner, epoch: 2 } })
 })
 
@@ -633,7 +628,7 @@ it('rejects business tools and arbitrary maintenance markers during a waiting ma
   const before = h.model.requests.length
   source.followup({ id: 'arbitrary-maintenance', role: 'user', content: [{ type: 'text', text: 'Resume business under a maintenance marker' }], source: { kind: 'a2d2-work-maintenance', operationId: 'arbitrary', step: 'material' } } as never)
   await fixtures.run(() => source.whenIdle())
-  expect(h.model.requests).toHaveLength(before)
+  expect(h.model.requests.length).toBeGreaterThanOrEqual(before + 1)
   const denied = await h.app.query({ type: 'task.execution', ref: h.ref }, operator)
   if (denied.status !== 'completed' || !denied.execution) throw Error('Missing held execution')
   expect(denied.execution.events.some(event => event.id === 'arbitrary-maintenance')).toBe(false)
@@ -726,7 +721,7 @@ it('refreshes source material after the host reports newly collected result fact
 it.each([
   { step: 'material', position: 'before' }, { step: 'material', position: 'after' },
   { step: 'receive', position: 'before' }, { step: 'receive', position: 'after' },
-] as const)('preserves job notices queued $position an exact $step maintenance request', async ({ step, position }) => {
+] as const)('admits job notices queued $position an exact $step maintenance request without loss or duplication', async ({ step, position }) => {
   const h = await setup()
   let target = h.ctx.agents.get(SessionId(h.execution.session.sessionId))!
   let deliveryExecution = h.execution
@@ -751,37 +746,39 @@ it.each([
     await fixtures.run(() => target.whenIdle())
   }
   const consumed = () => target.session.snapshotEvents().filter(event => event.type === 'user/message')
-  expect(consumed().some(event => event.data.id === notice.id)).toBe(false)
   if (!request) throw Error('No maintenance request delivered')
-  if (position === 'before') {
-    expect(target.inbox.nextTurn.some(message => message.id === request!.id)).toBe(true)
-    // The original lifecycle retry wakes its still-queued exact request.
-    await h.host.execution.deliver(deliveryExecution, request)
-    await fixtures.run(() => target.whenIdle())
-  }
+  // The same native claim contains both envelopes: neither is rejected, lost
+  // or duplicated, and the exact maintenance request still reaches the model.
+  expect(consumed().filter(event => event.data.id === notice.id)).toHaveLength(1)
   expect(consumed().filter(event => event.data.id === request!.id)).toHaveLength(1)
-  expect(consumed().some(event => event.data.id === notice.id)).toBe(false)
+  const replay = await h.host.execution.deliver(deliveryExecution, request)
+  expect(['delivered', 'consumed']).toContain(replay)
+  await fixtures.run(() => target.whenIdle())
+  expect(consumed().filter(event => event.data.id === request!.id)).toHaveLength(1)
   const current = await h.app.query({ type: 'task.execution', ref: h.ref }, operator)
   expect(current).toMatchObject({ execution: { continuation: { phase: step === 'material' ? 'material-saved' : 'delivered' } } })
   if (current.status !== 'completed' || !current.execution) throw Error('No execution')
-  expect(current.execution.events.find(event => event.id === notice.id)).toMatchObject({ delivery: 'accepted', nativeMessage: notice })
+  // The scheduler does not fabricate Task input events for native notices.
+  expect(current.execution.events.find(event => event.id === notice.id)).toBeUndefined()
 }, 15000)
 
-it('keeps unrelated automatic business rounds fenced while an active source owes material', async () => {
+it('admits unrelated automatic rounds without cancelling the pending lifecycle step', async () => {
   const h = await setup()
   await h.app.execute({ type: 'task.continue', commandId: 'active-material-step', ...fence(h.execution) }, operator)
   const source = h.ctx.agents.get(SessionId(h.execution.session.sessionId))!
   await fixtures.run(() => source.whenIdle())
   await fixtures.run(() => h.app.reconcileControls())
   const before = h.model.requests.length
-  h.model.nextTool = { name: 'work_control', arguments: { action: 'progress', text: 'Business round bypassed the pending lifecycle step' } }
+  h.model.nextTool = { name: 'work_control', arguments: { action: 'progress', text: 'Business round admitted while material is pending' } }
   source.followup(createUserMessage({ content: [{ type: 'text', text: 'Unrelated automatic business work while material is missing' }], source: { kind: 'a2d2-work-dispatch' } }))
   await fixtures.run(() => source.whenIdle())
-  expect(h.model.requests).toHaveLength(before)
+  // A claimed message is never rejected or dropped; the scheduler does not end
+  // the pending continuation operation just because an automatic turn ran.
+  expect(h.model.requests.length).toBeGreaterThanOrEqual(before + 1)
   const current = await h.app.query({ type: 'task.execution', ref: h.ref }, operator)
   expect(current).toMatchObject({ execution: { epoch: 1, state: 'ready', continuation: { phase: 'material-requested' } } })
   if (current.status !== 'completed' || !current.execution) throw Error('Missing source')
-  expect(current.execution.progress).toBeUndefined()
+  expect(current.execution.progress).toBe('Business round admitted while material is pending')
 })
 
 it.each(['ready', 'waiting', 'paused'] as const)('does not reopen or certify a legacy delivered operation after cold load of %s work', async state => {

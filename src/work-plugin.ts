@@ -22,6 +22,11 @@ import type { RequestRejection } from './route-auth.ts'
 
 export const name = 'a2d2-work'
 export const inject = ['webServer', 'connection']
+/**
+ * `executionGuard` and `guardMaxCorrections` remain accepted for profile
+ * compatibility but are deprecated no-ops: in-loop steering was removed in
+ * issue #376. Tool-level authorization still enforces Task authority.
+ */
 export interface Config { directory?: string; github?: boolean; executionGuard?: boolean; guardMaxCorrections?: number }
 export const Config: schema<Config> = schema.object({ directory: schema.string(), github: schema.boolean(), executionGuard: schema.boolean(), guardMaxCorrections: schema.number().min(0).max(10).step(1) })
 declare module '@deepseek-ai/cordis' {
@@ -52,7 +57,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (!llm) throw new Error('Host LLM service is unavailable')
     return llm.stream(options)
   })
-  const app = new WorkApplication(directory, new DshWorkHost(ctx, runtimeId), source, planner, { enabled: config.executionGuard, maxCorrections: config.guardMaxCorrections })
+  if (config.executionGuard || config.guardMaxCorrections !== undefined) {
+    ctx.logger.warn('a2d2-work: executionGuard and guardMaxCorrections are deprecated no-ops; DSH pre-step rejection and turn steering were removed in issue #376')
+  }
+  const app = new WorkApplication(directory, new DshWorkHost(ctx, runtimeId), source, planner)
   // Migrate legacy inline history/receipts and mutable source sidecars under the DAO writer lock.
   void app.ensureSourceSplit().catch(error => ctx.logger.warn(`Work store archive migration: ${String(error)}`))
   ctx.provide('a2d2Work', app)

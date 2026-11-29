@@ -26,7 +26,7 @@ it.each(['wait', 'pause'] as const)('accepts a real model self-%s before applyin
   const h = await setup()
   installWorkTools(h.ctx, h.app, 'runtime')
   installWorkControlRecovery(h.ctx, h.app)
-  h.model.nextTool = { name: 'work_control', arguments: { action, text: 'Which acceptance decision should I use?' } }
+  h.model.nextTool = { name: 'work_control', arguments: { action, text: 'Which acceptance decision should I use?', ...(action === 'wait' ? { yield_reason: 'human', checked_facts: ['The acceptance decision belongs to LF'], wake_condition: 'LF provides the decision' } : {}) } }
   const started = await h.app.execute({ type: 'task.start', commandId: 'tool-wait', ref: h.ref, expectedVersion: 1, resource: h.resource,
     agentId: h.agentId, agentPreset: 'contract', model: { provider: 'contract', model: 'selected' }, permissionPreset: 'workspace-write' }, operator)
   if (started.status !== 'completed' || !started.execution) throw new Error(JSON.stringify(started))
@@ -511,7 +511,7 @@ it('keeps a paused Task paused after cold restore while native conversations rem
   expect(cold.model.requests, JSON.stringify({ inbox: { nextTurn: resolved.agent.inbox.nextTurn, nextStep: resolved.agent.inbox.nextStep }, events: (await fixtures.run(() => cold.ctx.sessionController.inspect(resolved.agent.id))).events.slice(-8) })).toHaveLength(1)
 })
 
-it('recovers legacy buffered human content once on the next human turn without resuming the Task', async () => {
+it('keeps legacy buffered human content in its Task event without an in-loop merge', async () => {
   const h = await setup()
   const started = await h.app.execute({ type: 'task.start', commandId: 'legacy-buffer', ref: h.ref, expectedVersion: 1, resource: h.resource,
     agentId: h.agentId, agentPreset: 'contract', model: { provider: 'contract', model: 'selected' }, permissionPreset: 'workspace-write' }, operator)
@@ -535,9 +535,14 @@ it('recovers legacy buffered human content once on the next human turn without r
     await fixtures.run(() => resolved.agent.whenIdle())
   }
   expect(cold.model.requests).toHaveLength(2)
-  expect(cold.model.requests[0]!.messages).toEqual(expect.arrayContaining([expect.objectContaining({ id: original.id, content: original.content })]))
-  expect(resolved.agent.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.id === original.id)).toHaveLength(1)
-  expect(await cold.app.query({ type: 'task.execution', ref: h.ref }, operator)).toMatchObject({ execution: { state: 'waiting', owner: execution.owner, epoch: execution.epoch, session: execution.session } })
+  // Input is no longer merged from the Task inbox inside a pre-step. The legacy
+  // human event stays a pending Task input and never enters the native request.
+  for (const request of cold.model.requests) expect(JSON.stringify(request.messages)).not.toContain('Saved question')
+  expect(resolved.agent.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.id === original.id)).toHaveLength(0)
+  const retained = await cold.app.query({ type: 'task.execution', ref: h.ref }, operator)
+  expect(retained).toMatchObject({ execution: { state: 'waiting', owner: execution.owner, epoch: execution.epoch, session: execution.session } })
+  if (retained.status !== 'completed' || !retained.execution) throw new Error('Missing execution')
+  expect(retained.execution.events.find(event => event.id === original.id)).toMatchObject({ delivery: 'accepted', nativeMessage: original })
 })
 
 it('explicitly reuses a compatible nonempty related Session while review association never grants coordination', async () => {

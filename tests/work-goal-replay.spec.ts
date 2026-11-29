@@ -33,13 +33,17 @@ function goalMessage(): NativeWorkMessage {
 it('leaves rejected Goal rounds with their producer instead of retaining them as Task input', async () => {
   const h = await setup()
   await h.app.execute({ type: 'task.control', commandId: 'wait', ...h.fence, action: 'wait', text: 'Wait for approval' }, operator)
+  await fixtures.run(() => h.app.reconcileControls())
   h.agent.followup(goalMessage() as never)
   await fixtures.run(() => h.agent.whenIdle())
   const result = await h.app.query({ type: 'task.execution', ref: h.fence.ref }, operator)
+  // The native turn is admitted because A²D² no longer rejects claimed input in
+  // a pre-step. The Goal envelope is still not retained as Task input.
+  expect(h.model.requests).toHaveLength(2)
   expect(result).toMatchObject({ execution: { state: 'waiting' } })
   if (result.status !== 'completed' || !result.execution) throw new Error('Missing execution')
   expect(result.execution.events.some(event => event.id === 'stale-goal-round')).toBe(false)
-  expect(h.model.requests).toHaveLength(1)
+  expect(result.execution.control).toMatchObject({ action: 'wait' })
 })
 it.each(['accepted', 'delivered'])('discards a previously %s Goal round without replaying empty turns and preserves human input', async delivery => {
   const h = await setup()
