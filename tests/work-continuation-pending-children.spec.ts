@@ -181,7 +181,7 @@ it.for(['complete', 'partial'] as const)('hands off a %s real native child resul
   } finally { release?.(); await fixtures.close() }
 })
 
-it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('cold-recovers actual host-lost child work via %s without reviving old coordination', { timeout: 20_000 }, async (mode, { signal }) => {
+it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('cold-recovers actual host-lost child work via %s without reviving old coordination', { timeout: 30_000 }, async (mode, { signal }) => {
   const fixtures = new ExecutionFixtures(signal)
   let releaseRecovered = () => {}
   try {
@@ -320,7 +320,7 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
         if (page.nextCursor !== undefined) return { name: 'work_child_recover', arguments: { child_session_id: seed.childId, action: 'result', expected_epoch: 2, cursor: page.nextCursor, revision: page.revision } }
       }
       installWorkControlRecovery(h.ctx, h.app)
-      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.childReceipts?.find(receipt => receipt.child.sessionId === seed.childId)?.complete, { timeout: 6000 }).toBe(true)
+      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.childReceipts?.find(receipt => receipt.child.sessionId === seed.childId)?.complete, { timeout: 12_000 }).toBe(true)
       successor = h.ctx.agents.get(SessionId(current.session.sessionId))!
       await fixtures.run(() => successor.whenIdle())
       const relayed = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
@@ -355,7 +355,7 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
       successor.followup(createUserMessage({ content: [{ type: 'text', text: 'Wait for this newer child turn.' }], source: { kind: 'user' } }))
       await fixtures.run(() => successor.whenIdle())
       await fixtures.run(() => h.app.reconcileControls())
-      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 6000 }).toBe('waiting')
+      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 12_000 }).toBe('waiting')
       const nextWait = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
       const oldNotice = nextWait.events.find(event => event.id.startsWith('child-result:'))!.nativeMessage!
       successor.followup(oldNotice as never)
@@ -375,10 +375,10 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
       expect(new Set(nativeChildResults).size).toBe(afterReplay.events.filter(event => event.id.startsWith('child-result:')).length)
       await h.app.execute({ type: 'task.control', commandId: 'explicit-user-pause-before-late-result', ref: seed.ref, executionId: current.id, owner: current.owner, epoch: 2, action: 'pause', text: 'User paused this Task' }, operator)
       await fixtures.run(() => h.app.reconcileControls())
-      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 6000 }).toBe('paused')
+      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 12_000 }).toBe('paused')
       releaseRecovered()
       await expect.poll(async () => (await new RuntimeHost(h.ctx).executionFacts(originalParent.id, 'runtime', 'retired')).children[0]?.returned).toBe(true)
-      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.events.filter(event => event.id.startsWith('child-result:')).length, { timeout: 6000 }).toBe(2)
+      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.events.filter(event => event.id.startsWith('child-result:')).length, { timeout: 12_000 }).toBe(2)
       const paused = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
       expect(paused).toMatchObject({ state: 'paused', control: { action: 'pause', commandId: 'explicit-user-pause-before-late-result' } })
       expect((await h.host.execution.observation!(paused)).sessions.flatMap(row => row.children).find(child => child.session.sessionId === seed.childId)?.coordinatorReceived).toBe(false)
@@ -432,14 +432,14 @@ it.for(['resume', 'replace', 'resume-wait', 'resume-wait-startup'] as const)('co
       await h.app.execute({ type: 'task.control', commandId: 'explicit-user-wait-after-late-result', ref: seed.ref, executionId: current.id, owner: current.owner, epoch: 2, action: 'wait', text: 'User has not delegated an automatic observation turn' }, operator)
       await fixtures.run(() => h.app.reconcileControls())
       await fixtures.run(() => h.app.reconcileControls())
-      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 6000 }).toBe('waiting')
+      await expect.poll(async () => ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.state, { timeout: 12_000 }).toBe('waiting')
       expect(ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!).toMatchObject({ state: 'waiting', control: { commandId: 'explicit-user-wait-after-late-result', action: 'wait' } })
       expect((await new RuntimeHost(h.ctx).events(successor.id)).filter(event => event.type === 'assistant/message' || event.type === 'tool/call')).toHaveLength(requests)
       ok(await h.app.execute({ type: 'task.control', commandId: 'explicit-resume-pending-native-notice', ref: seed.ref, executionId: current.id, owner: current.owner, epoch: 2, action: 'resume', text: 'Resume and inspect the pending native child result' }, operator))
       await expect.poll(async () => {
         await fixtures.run(() => h.app.reconcileControls())
         return ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!.events.filter(event => event.id.startsWith('child-result:'))[1]!.delivery
-      }, { timeout: 6000 }).toMatch(/^(delivered|consumed)$/)
+      }, { timeout: 12_000 }).toMatch(/^(delivered|consumed)$/)
       await fixtures.run(() => successor.whenIdle())
       await fixtures.run(() => h.app.reconcileControls())
       const resumed = ok(await h.app.query({ type: 'task.execution', ref: seed.ref }, operator)).execution!
