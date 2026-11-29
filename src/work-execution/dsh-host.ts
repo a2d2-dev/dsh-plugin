@@ -324,26 +324,25 @@ export class DshWorkExecutionHost implements WorkExecutionHost {
   async sealInput(execution: WorkExecution, operationId: string): Promise<{ seq: number; messages: readonly import('../work-types.ts').NativeWorkMessage[] }> {
     const id = SessionId(execution.session.sessionId)
     const agent = await this.runtime.agent(id)
-    let events = await this.runtime.events(id)
+    // The source intake boundary is a read-only log position. A fresh seal uses
+    // the current log head; the caller persists that seq on the continuation
+    // operation. A crash before the save conservatively advances the boundary
+    // instead of losing payload, and no native inbox entry is created, claimed
+    // or removed (#376: A²D² owns no inbox writes).
+    await this.runtime.flush(agent)
+    const events = await this.runtime.events(id)
     const markerId = MessageId(`intake-seal:${operationId}`)
-    const findMarker = () => events.find(event => event.type === 'agent/inbox/spliced' && event.data.inserted?.some((message: UserMessage) => message.id === markerId))
-    let marker = findMarker()
-    if (!marker) {
-      // Session.append cannot mark external event types ignorable. Use the
-      // published durable inbox splice vocabulary and remove this inert notice
-      // synchronously under maintenance, before it can enter a model request.
-      agent.followup({ id: markerId, role: 'user', content: [], source: { kind: 'a2d2-work-input-seal', operationId } })
-      if (!agent.inbox.remove(markerId)) throw new WorkExecutionError('continuation-seal-failed', 'The source intake marker escaped maintenance')
-      await this.runtime.flush(agent)
-      events = await this.runtime.events(id)
-      marker = findMarker()
-      if (!marker) throw new WorkExecutionError('continuation-seal-missing', 'Durable intake marker could not be read back')
-    } else await this.runtime.flush(agent)
+    // Legacy operations may still carry the old durable marker; reuse its seq
+    // so one operation keeps a stable boundary across retries.
+    const legacyMarker = events.find(event => event.type === 'agent/inbox/spliced'
+      && (event.data as { inserted?: readonly UserMessage[] }).inserted?.some(message => message.id === markerId))
+    const head = events.reduce((max, event) => Math.max(max, event.seq), 0)
+    const boundary = legacyMarker?.seq ?? head + 1
     const lanes: Record<string, import('../work-types.ts').NativeWorkMessage[]> = { 'next-turn': [], 'next-step': [] }
     const unconsumed = new Map<string, import('../work-types.ts').NativeWorkMessage>()
     const consumed = new Set<string>()
     for (const event of events) {
-      if (event.seq >= marker.seq) break
+      if (event.seq >= boundary) break
       if (event.type === 'agent/inbox/spliced') {
         const data = event.data as { target: string; start: number; removedCount?: number; inserted: import('../work-types.ts').NativeWorkMessage[]; outcome?: string }
         const lane = lanes[data.target]
@@ -356,7 +355,7 @@ export class DshWorkExecutionHost implements WorkExecutionHost {
       } else if (event.type === 'user/message') consumed.add(event.data.id as string)
     }
     for (const id of consumed) unconsumed.delete(id)
-    return { seq: marker.seq, messages: structuredClone([...unconsumed.values()]) }
+    return { seq: boundary, messages: structuredClone([...unconsumed.values()]) }
   }
   pending(execution: WorkExecution): readonly import('../work-types.ts').NativeWorkMessage[] {
     const agent = this.service('agents').get(SessionId(execution.session.sessionId))

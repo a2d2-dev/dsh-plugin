@@ -58,8 +58,8 @@ pnpm build
 静态回归在 `tests/no-in-loop-gate.spec.ts`：
 
 - 扫描 `src/`（排除 legacy disabled 的 `src/task-runtime/**`）。
-- 断言没有 pre-step / turn-stopping 注册、没有 `kind: 'reject'`、没有 inbox 写。
-- 唯一例外是 `work-execution/dsh-host.ts` 的 `sealInput()`：它在 source maintenance 内同步移除自己插入的惰性 intake seal 标记，不涉及任何 claimed 的用户或自动消息；测试对该例外做精确计数和上下文断言。
+- 断言没有 pre-step / turn-stopping 注册、没有 `kind: 'reject'`、没有任何原生 inbox 写（`remove/splice/clear`）。
+- `sealInput()` 以只读日志位置确定 source intake 边界：新 seal 取当前日志 head + 1，调用方把该 seq 持久化到 continuation operation；旧的 marker 只读复用。崩溃发生在保存前时会保守前移边界，不丢 payload，也不写 inbox。
 
 ## 相关记录
 

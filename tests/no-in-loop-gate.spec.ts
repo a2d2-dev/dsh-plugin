@@ -16,15 +16,11 @@ import { expect, it } from 'vitest'
  *   public wake latch removes only a transient self-inserted signal under
  *   maintenance. It is scheduled for removal in Phase 1.
  *
- * Documented in-tree exception:
- * - `src/work-execution/dsh-host.ts` `sealInput` removes its own inert durable
- *   intake marker synchronously under source maintenance, before the marker can
- *   enter a model request. It never removes a claimed user/automatic message.
+ * A²D² must own no native inbox writes at all. The continuation intake seal
+ * reads a log position instead of inserting and removing a marker message.
  */
 const EXCLUDED_DIRECTORIES = ['task-runtime']
-const ALLOWED_INBOX_MUTATIONS = new Map([
-  ['work-execution/dsh-host.ts', 1],
-])
+const ALLOWED_INBOX_MUTATIONS = new Map<string, number>()
 const INBOX_MUTATION = /\.inbox\.(?:remove|splice|clear)\s*\(/g
 
 async function sources(directory: string): Promise<string[]> {
@@ -49,11 +45,6 @@ it('keeps A²D² source free of in-loop inbox writes and pre-step rejection', as
     const mutations = [...text.matchAll(INBOX_MUTATION)].length
     const budget = ALLOWED_INBOX_MUTATIONS.get(name) ?? 0
     expect(mutations, `${name} must contain no inbox mutation outside the documented allowlist`).toBe(budget)
-    if (mutations) {
-      // The only allowed write is the maintenance-owned intake seal marker.
-      expect(text).toContain("agent.inbox.remove(markerId)")
-      expect(text).toContain("kind: 'a2d2-work-input-seal'")
-    }
     expect(text, `${name} must not gate native input in a pre-step`).not.toMatch(/['"]agent\/pre-step['"]/)
     expect(text, `${name} must not steer a stopping turn`).not.toMatch(/['"]agent\/turn-stopping['"]/)
     expect(text, `${name} must not reject a pre-step claim`).not.toMatch(/\bkind\s*:\s*['"]reject['"]/)

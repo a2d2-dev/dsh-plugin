@@ -102,7 +102,7 @@ it.each(['material-request', 'successor-create', 'source-take', 'source-seal', '
   const kickoff = h.model.requests.concat(restored.model.requests).find(request => request.messages.some(message => message.id === operation.kickoffId))!
   expect(JSON.stringify(kickoff.messages)).toContain(specificationPath)
   expect(JSON.stringify(kickoff.messages)).not.toContain(standaloneToken)
-  expect(sourceLog.events.filter(event => event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === `intake-seal:${operation.operationId}`))).toHaveLength(1)
+  expect(sourceLog.events.filter(event => event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === `intake-seal:${operation.operationId}`))).toHaveLength(0)
   if (cutoverInput) {
     expect(sourceLog.events.filter(event => event.type === 'user/message' && event.data.id === cutoverInput!.id)).toHaveLength(1)
     expect(successorLog.events.filter(event => event.type === 'user/message' && event.data.id === cutoverInput!.id)).toHaveLength(0)
